@@ -1,10 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Lightweight RAM-only temperature ring-buffer logger for luci-app-fx3060.
-# Appends epoch,uptime_s,soc_c,wifi5g_c,wifi2g_c every 60s to /tmp/fx3060_temps.csv
-# (capped at 1440 samples = 24 hours, ~35 KB in tmpfs, zero flash wear).
+# Appends epoch,uptime_s,soc_c,wifi5g_c,wifi2g_c,phy2g5_c every 60s to /tmp/fx3060_temps.csv
+# (capped at 1440 samples = 24 hours, ~40 KB in tmpfs, zero flash wear).
 
 LOG="${FX3060_TEMP_LOG:-/tmp/fx3060_temps.csv}"
+PHY_CACHE="${FX3060_PHY_TEMP_CACHE:-/tmp/fx3060_phy2g5_temp}"
 INTERVAL="${FX3060_TEMP_INTERVAL:-60}"
 MAX_LINES="${FX3060_TEMP_MAX:-1440}"
 
@@ -14,8 +15,18 @@ read_wifi_temp() {
 	sed -n 's/.*temperature:[[:space:]]*\(-\{0,1\}[0-9][0-9]*\).*/\1/p' "$f" 2>/dev/null | head -n 1
 }
 
+read_phy2g5_temp() {
+	local hex raw
+	[ -w /proc/rtl8221b/phy ] || return 0
+	echo "mmdr 0 7 31 0xbd84" > /proc/rtl8221b/phy 2>/dev/null || return 0
+	hex=$(dmesg 2>/dev/null | sed -n 's/.*MmdPhyRead: reg 0xbd84, data 0x\([0-9a-fA-F][0-9a-fA-F]*\).*/\1/p' | tail -n 1)
+	[ -n "$hex" ] || return 0
+	raw=$((0x$hex & 0x3ff))
+	awk -v r="$raw" 'BEGIN { printf "%.1f", r / 2.0 }'
+}
+
 sample_once() {
-	local now up soc_raw soc w0 w1 lines
+	local now up soc_raw soc w0 w1 p25 lines
 	now=$(date +%s)
 	up=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || echo 0)
 	soc=""
@@ -25,7 +36,9 @@ sample_once() {
 	fi
 	w0=$(read_wifi_temp wlan0)
 	w1=$(read_wifi_temp wlan1)
-	printf '%s,%s,%s,%s,%s\n' "$now" "$up" "$soc" "$w0" "$w1" >> "$LOG"
+	p25=$(read_phy2g5_temp)
+	[ -n "$p25" ] && printf '%s\n' "$p25" > "$PHY_CACHE"
+	printf '%s,%s,%s,%s,%s,%s\n' "$now" "$up" "$soc" "$w0" "$w1" "$p25" >> "$LOG"
 	lines=$(wc -l < "$LOG" 2>/dev/null || echo 0)
 	if [ "$lines" -gt "$MAX_LINES" ]; then
 		tail -n "$MAX_LINES" "$LOG" > "${LOG}.tmp" && mv -f "${LOG}.tmp" "$LOG"

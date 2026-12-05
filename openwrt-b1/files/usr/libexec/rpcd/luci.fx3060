@@ -5,6 +5,7 @@
 'use strict';
 
 import * as fs from 'fs';
+import { log } from 'math';
 
 function read_trim(path) {
 	const s = fs.readfile(path);
@@ -107,6 +108,11 @@ function handle_status() {
 		}
 	}
 
+	const phy2g5_raw = read_trim('/tmp/fx3060_phy2g5_temp');
+	const phy2g5_c = (phy2g5_raw && match(phy2g5_raw, /^-?[0-9]+(\.[0-9]+)?$/))
+		? +phy2g5_raw
+		: null;
+
 	return {
 		cpu: {
 			cur_khz: (cur_raw && match(cur_raw, /^[0-9]+$/)) ? int(cur_raw) : null,
@@ -119,6 +125,7 @@ function handle_status() {
 			soc_c: (soc_c != null) ? (int(soc_c * 10 + 0.5) / 10.0) : null,
 			wifi5g_c: parse_wifi_temp('wlan0'),
 			wifi2g_c: parse_wifi_temp('wlan1'),
+			phy2g5_c,
 		},
 		fc: {
 			wan_port_mask: mask_m ? mask_m[1] : null,
@@ -159,6 +166,7 @@ function handle_history() {
 				soc: length(parts[2]) ? +parts[2] : null,
 				w5: length(parts[3]) ? int(parts[3]) : null,
 				w2: length(parts[4]) ? int(parts[4]) : null,
+				phy2g5: (length(parts) >= 6 && length(parts[5])) ? +parts[5] : null,
 			});
 		}
 	}
@@ -214,11 +222,160 @@ function handle_boot_stock() {
 	return { ok: true, target_bank: 0, version: ver0 };
 }
 
+function uw01_to_dbm(raw) {
+	if (raw == null || raw <= 0)
+		return null;
+	// raw is in 0.1 uW units; 1 mW = 10000 units
+	const dbm = 10.0 * (log(raw * 0.0001) / log(10.0));
+	return (dbm >= 0) ? (int(dbm * 100 + 0.5) / 100.0) : (int(dbm * 100 - 0.5) / 100.0);
+}
+
+function read_pon_dom() {
+	const out = {
+		present: false,
+		i2c_bus: '/dev/i2c-0',
+		i2c_addr: '0x51',
+		tool_available: (fs.stat('/usr/sbin/i2ctransfer') != null || fs.stat('/usr/bin/i2ctransfer') != null),
+		temp_c: null,
+		vcc_v: null,
+		tx_bias_ma: null,
+		tx_power_uw: null,
+		tx_power_dbm: null,
+		rx_power_uw: null,
+		rx_power_dbm: null,
+		status_hex: null,
+		tx_disable: null,
+		tx_fault: null,
+		rx_los: null,
+		error: null,
+	};
+	if (fs.stat('/dev/i2c-0') == null) {
+		out.error = '/dev/i2c-0 not found';
+		return out;
+	}
+	if (!out.tool_available) {
+		out.error = 'i2ctransfer (i2c-tools) not installed';
+		return out;
+	}
+	const p = fs.popen('i2ctransfer -y 0 w1@0x51 0x60 r15 2>/dev/null', 'r');
+	if (!p) {
+		out.error = 'Failed to run i2ctransfer';
+		return out;
+	}
+	const raw = trim(p.read('all') || '');
+	const rc = p.close();
+	if (rc != 0 || !raw) {
+		out.error = 'No optical transceiver response at I2C 0x51';
+		return out;
+	}
+	const toks = split(raw, /\s+/);
+	if (length(toks) < 15) {
+		out.error = 'Short SFF-8472 DOM read';
+		return out;
+	}
+	const b = [];
+	for (let i = 0; i < 15; i++)
+		push(b, hex(toks[i]));
+
+	let raw_t = (b[0] << 8) | b[1];
+	if (raw_t >= 32768)
+		raw_t -= 65536;
+	const raw_v = (b[2] << 8) | b[3];
+	const raw_bias = (b[4] << 8) | b[5];
+	const raw_tx = (b[6] << 8) | b[7];
+	const raw_rx = (b[8] << 8) | b[9];
+	const status = b[14];
+
+	out.present = true;
+	out.temp_c = int((raw_t / 256.0) * 100 + (raw_t >= 0 ? 0.5 : -0.5)) / 100.0;
+	out.vcc_v = int(raw_v * 0.1 + 0.5) / 1000.0;
+	out.tx_bias_ma = int(raw_bias * 2 + 0.5) / 1000.0;
+	out.tx_power_uw = int(raw_tx + 0.5) / 10.0;
+	out.tx_power_dbm = uw01_to_dbm(raw_tx);
+	out.rx_power_uw = int(raw_rx + 0.5) / 10.0;
+	out.rx_power_dbm = uw01_to_dbm(raw_rx);
+	out.status_hex = sprintf('0x%02x', status);
+	out.tx_disable = ((status & 0xc0) != 0);
+	out.tx_fault = ((status & 0x04) != 0);
+	out.rx_los = (((status & 0x02) != 0) || raw_rx == 0);
+	return out;
+}
+
+function read_fxs_status() {
+	const info = read_trim('/proc/voip/info');
+	const snd = read_trim('/proc/voip/maps/snd') || '';
+	const bind = read_trim('/proc/voip/maps/bind') || '';
+	const devs = read_trim('/proc/devices') || '';
+
+	let char_major = null;
+	for (let line in split(devs, '\n')) {
+		const mm = match(line, /^\s*([0-9]+)\s+voip(\s|$)/);
+		if (mm) {
+			char_major = int(mm[1]);
+			break;
+		}
+	}
+
+	const ver_m = info ? match(info, /VoIP Version\s*:\s*([^\n]+)/) : null;
+	const ch_m = info ? match(info, /VoIP Channel Number\s*:\s*([0-9]+)/) : null;
+	const slic_m = info ? match(info, /SLIC Number\s*:\s*([0-9]+)/) : null;
+
+	let chip_raw = null;
+	for (let line in split(snd, '\n')) {
+		const cm = match(line, /^\s*0\s+([A-Za-z0-9_-]+)/);
+		if (cm) {
+			chip_raw = cm[1];
+			break;
+		}
+	}
+
+	let dsp_active = false;
+	for (let line in split(bind, '\n')) {
+		const bm = match(line, /^\s*0\s+([0-9]+)\s+([0-9]+)/);
+		if (bm) {
+			dsp_active = (int(bm[1]) != 0);
+			break;
+		}
+	}
+
+	const codecs = [];
+	if (info) {
+		for (let line in split(info, '\n')) {
+			const cm = match(line, /^\s*-\s*([^:]+):\s*Yes/i);
+			if (cm)
+				push(codecs, trim(cm[1]));
+		}
+	}
+
+	const chip_label = (chip_raw == 'dxs101')
+		? 'Lantiq DuSLIC-XS (dxs101, SPI0)'
+		: (chip_raw || null);
+
+	return {
+		driver_loaded: (info != null),
+		version: ver_m ? trim(ver_m[1]) : null,
+		channels: ch_m ? int(ch_m[1]) : 0,
+		slic_count: slic_m ? int(slic_m[1]) : 0,
+		slic_chip: chip_label,
+		char_major,
+		dsp_active,
+		codecs,
+	};
+}
+
+function handle_peripherals() {
+	return {
+		pon: read_pon_dom(),
+		fxs: read_fxs_status(),
+	};
+}
+
 const cmd = ARGV[0];
 if (cmd == 'list') {
 	printf('%J\n', {
 		status: {},
 		history: {},
+		peripherals: {},
 		flush_flows: {},
 		apply: {},
 		set_cpu_freq: { freq_khz: 1000000 },
@@ -231,6 +388,8 @@ if (cmd == 'list') {
 		res = handle_status();
 	else if (method == 'history')
 		res = handle_history();
+	else if (method == 'peripherals')
+		res = handle_peripherals();
 	else if (method == 'flush_flows')
 		res = handle_flush_flows();
 	else if (method == 'apply')

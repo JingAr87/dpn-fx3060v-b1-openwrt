@@ -4,7 +4,7 @@
 		"read": {
 			"uci": [ "fx3060" ],
 			"ubus": {
-				"luci.fx3060": [ "status", "history" ]
+				"luci.fx3060": [ "status", "history", "peripherals" ]
 			}
 		},
 		"write": {

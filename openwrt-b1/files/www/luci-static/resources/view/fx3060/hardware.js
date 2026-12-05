@@ -44,6 +44,12 @@ const callSetCpuFreq = rpc.declare({
 	expect: {}
 });
 
+const callPeripherals = rpc.declare({
+	object: 'luci.fx3060',
+	method: 'peripherals',
+	expect: {}
+});
+
 function fmtTemp(val) {
 	if (val == null)
 		return null;
@@ -117,6 +123,7 @@ function renderStatusTable(st) {
 		[ _('SoC CPU Temperature'), tempBadge(temps.soc_c) ],
 		[ _('5 GHz Wi-Fi (wlan0) Temperature'), tempBadge(temps.wifi5g_c) ],
 		[ _('2.4 GHz Wi-Fi (wlan1) Temperature'), tempBadge(temps.wifi2g_c) ],
+		[ _('2.5GbE PHY (RTL8221B) Temperature'), tempBadge(temps.phy2g5_c) ],
 		[ _('2.5GbE WAN PHY (lan1)'), wanText ],
 		[ _('FleetConntrack Flows'), flowText ],
 		[ _('FleetConntrack WAN Mask'), fc.wan_port_mask || _('N/A') ],
@@ -147,9 +154,10 @@ function renderTempChart(points) {
 	const plotH = H - padT - padB;
 
 	const series = [
-		{ key: 'soc', label: _('SoC CPU'), color: '#e53935' },
-		{ key: 'w5',  label: _('5 GHz Wi-Fi'), color: '#1e88e5' },
-		{ key: 'w2',  label: _('2.4 GHz Wi-Fi'), color: '#43a047' }
+		{ key: 'soc',    label: _('SoC CPU'), color: '#e53935' },
+		{ key: 'w5',     label: _('5 GHz Wi-Fi'), color: '#1e88e5' },
+		{ key: 'w2',     label: _('2.4 GHz Wi-Fi'), color: '#43a047' },
+		{ key: 'phy2g5', label: _('2.5GbE PHY'), color: '#8e24aa' }
 	];
 
 	let minT = Infinity, maxT = -Infinity;
@@ -534,11 +542,115 @@ return view.extend({
 
 			const hwPane = E('div', {}, [ rendered[0], runtimeOcPane ]);
 
+			function statusPill(text, bg) {
+				return E('span', {
+					'style': 'display:inline-block;padding:2px 8px;border-radius:4px;font-weight:600;color:#fff;font-size:85%;background:' + bg
+				}, text);
+			}
+
+			function renderPeripheralsTables(data) {
+				const pon = (data && data.pon) || {};
+				const fxs = (data && data.fxs) || {};
+
+				const ponRows = [];
+				if (pon.present) {
+					const rxBadge = pon.rx_los
+						? statusPill(_('LOS (No Optical Signal)'), '#757575')
+						: statusPill(Number(pon.rx_power_dbm).toFixed(2) + ' dBm', '#2e7d32');
+					const txBadge = pon.tx_disable
+						? statusPill(_('Laser Disabled (Safe)'), '#1565c0')
+						: (pon.tx_fault
+							? statusPill(_('TX Fault'), '#c62828')
+							: statusPill(pon.tx_power_dbm != null ? Number(pon.tx_power_dbm).toFixed(2) + ' dBm' : _('Active'), '#2e7d32'));
+					ponRows.push(
+						[ _('Transceiver Bus'), E('span', {}, [ pon.i2c_bus + ' @ ' + pon.i2c_addr + ' ', statusPill(_('Detected (SFF-8472 A2h)'), '#2e7d32') ]) ],
+						[ _('RX Optical Power'), rxBadge ],
+						[ _('TX Laser State'), txBadge ],
+						[ _('TX Bias Current'), pon.tx_bias_ma != null ? Number(pon.tx_bias_ma).toFixed(3) + ' mA' : _('N/A') ],
+						[ _('Supply Voltage (Vcc)'), pon.vcc_v != null ? Number(pon.vcc_v).toFixed(3) + ' V' : _('N/A') ],
+						[ _('BOSA Temperature (raw)'), pon.temp_c != null ? Number(pon.temp_c).toFixed(2) + ' °C (' + _('uncalibrated until BOSA cal loaded') + ')' : _('N/A') ],
+						[ _('SFF-8472 Status Byte'), pon.status_hex || _('N/A') ]
+					);
+				} else {
+					ponRows.push([ _('Transceiver Status'), statusPill(pon.error || _('Not detected'), '#757575') ]);
+				}
+
+				const fxsRows = [
+					[ _('Kernel VoIP Driver'), fxs.driver_loaded ? statusPill(_('Loaded (char major ') + (fxs.char_major || '?') + ')', '#2e7d32') : statusPill(_('Not Loaded'), '#757575') ],
+					[ _('SLIC Hardware'), fxs.slic_chip || _('Not probed') ],
+					[ _('VoIP DSP Coprocessor'), fxs.dsp_active
+						? statusPill(_('Active'), '#2e7d32')
+						: statusPill(_('Standby — 0 MB RAM / 0% CPU overhead'), '#1565c0') ],
+					[ _('Channels / SLICs'), _('%d channel(s), %d SLIC(s)').format(fxs.channels || 0, fxs.slic_count || 0) ],
+					[ _('Supported Codecs'), (fxs.codecs && fxs.codecs.length) ? fxs.codecs.join(', ') : _('N/A') ],
+					[ _('Driver Build'), fxs.version || _('N/A') ]
+				];
+
+				function mkTable(rows) {
+					return E('div', { 'class': 'table' }, rows.map(function(row) {
+						return E('div', { 'class': 'tr' }, [
+							E('div', { 'class': 'td left', 'style': 'width:33%;font-weight:600' }, row[0]),
+							E('div', { 'class': 'td left' }, row[1])
+						]);
+					}));
+				}
+
+				return E('div', {}, [
+					E('div', { 'class': 'cbi-section' }, [
+						E('h3', {}, _('GPON Optical Transceiver (Phase 1 — I2C DOM)')),
+						E('div', { 'class': 'cbi-section-descr' },
+							_('On-demand SFF-8472 optical transceiver telemetry read directly over /dev/i2c-0. No PLOAM/OMCI background daemon is running.')),
+						mkTable(ponRows)
+					]),
+					E('div', { 'class': 'cbi-section' }, [
+						E('h3', {}, _('FXS Analog Telephone Port (Lantiq DuSLIC-XS)')),
+						E('div', { 'class': 'cbi-section-descr' },
+							_('Read-only hardware status for the on-board SLIC. The 2.65 MB VoIP DSP firmware stays unloaded in standby so FXS uses zero background RAM or CPU when unused.')),
+						mkTable(fxsRows)
+					])
+				]);
+			}
+
+			const periphContent = E('div', { 'style': 'padding:10px 0;color:#666' },
+				_('Click "Probe Now" to query optical transceiver DOM and FXS SLIC hardware on demand.'));
+			let periphLoaded = false;
+
+			const periphRefreshBtn = E('button', {
+				'class': 'btn cbi-button cbi-button-action',
+				'click': function(ev) {
+					ev.preventDefault();
+					periphRefreshBtn.disabled = true;
+					periphRefreshBtn.textContent = _('Probing...');
+					callPeripherals().then(function(data) {
+						periphLoaded = true;
+						periphRefreshBtn.disabled = false;
+						periphRefreshBtn.textContent = _('Probe / Refresh');
+						dom.content(periphContent, renderPeripheralsTables(data));
+					}).catch(function(err) {
+						periphRefreshBtn.disabled = false;
+						periphRefreshBtn.textContent = _('Probe / Refresh');
+						dom.content(periphContent, E('div', { 'class': 'alert-message warning' }, String(err)));
+					});
+				}
+			}, _('Probe / Refresh'));
+
+			const periphPane = E('div', {}, [
+				E('div', { 'class': 'cbi-section' }, [
+					E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px' }, [
+						E('div', { 'class': 'cbi-section-descr', 'style': 'margin:0' },
+							_('On-demand peripheral diagnostics. Neither GPON nor FXS runs any background daemon or polling loop.')),
+						periphRefreshBtn
+					]),
+					periphContent
+				])
+			]);
+
 			const tabs = [
-				{ id: 'overview', title: _('Overview & Thermals'), body: overviewPane },
-				{ id: 'hardware', title: _('Hardware & Offload'), body: hwPane },
-				{ id: 'wifi5g',   title: _('Wi-Fi 6 (5 GHz)'), body: rendered[1] },
-				{ id: 'wifi2g',   title: _('Wi-Fi 6 (2.4 GHz)'), body: rendered[2] }
+				{ id: 'overview',    title: _('Overview & Thermals'), body: overviewPane },
+				{ id: 'hardware',    title: _('Hardware & Offload'), body: hwPane },
+				{ id: 'wifi5g',      title: _('Wi-Fi 6 (5 GHz)'), body: rendered[1] },
+				{ id: 'wifi2g',      title: _('Wi-Fi 6 (2.4 GHz)'), body: rendered[2] },
+				{ id: 'peripherals', title: _('Peripherals (PON & FXS)'), body: periphPane }
 			];
 
 			const tabNav = E('ul', { 'class': 'cbi-tabmenu' });
@@ -550,6 +662,8 @@ return view.extend({
 					tabs[i].li.className = active ? 'cbi-tab' : 'cbi-tab-disabled';
 					tabs[i].body.style.display = active ? '' : 'none';
 				}
+				if (id === 'peripherals' && !periphLoaded)
+					periphRefreshBtn.click();
 			}
 
 			for (let i = 0; i < tabs.length; i++) {
