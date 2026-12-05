@@ -1,0 +1,13 @@
+{
+	"admin/system/fx3060": {
+		"title": "FX3060 Hardware",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "fx3060/hardware"
+		},
+		"depends": {
+			"acl": [ "luci-app-fx3060" ]
+		}
+	}
+}

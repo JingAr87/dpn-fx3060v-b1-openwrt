@@ -1,0 +1,24 @@
+#!/bin/sh
+# Refresh /var/run/lan1_speed from the RTL8221B external 2.5G PHY (Port 4)
+# on wan/lan1 link-up so LuCI Port Status can show 1 GbE / 2.5 GbE without
+# polling /proc/rtl8221b/link_status (which logs to dmesg on every read).
+
+[ "$ACTION" = "ifup" -o "$ACTION" = "ifupdate" ] || exit 0
+[ "$DEVICE" = "lan1" -o "$INTERFACE" = "wan" -o "$INTERFACE" = "wan6" ] || exit 0
+[ -r /proc/rtl8221b/link_status ] || exit 0
+
+cat /proc/rtl8221b/link_status >/dev/null 2>&1
+speed=$(dmesg | awk '
+	/Port 4[[:space:]]+\[Addr 7\]/ { in_blk=1; next }
+	in_blk && /Speed[[:space:]]*:/ {
+		if (match($0, /\([0-9]+\)/)) {
+			s = substr($0, RSTART + 1, RLENGTH - 2)
+		}
+		in_blk=0
+	}
+	END { if (s != "") print s }
+')
+if [ -n "$speed" ]; then
+	mkdir -p /var/run
+	printf '%s\n' "$speed" > /var/run/lan1_speed
+fi

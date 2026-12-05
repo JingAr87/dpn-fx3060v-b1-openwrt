@@ -1,0 +1,70 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Because br-lan (and any other brctl-managed bridge) is created externally
+# (due to CONFIG_BRIDGE_VLAN_FILTERING=n on stock 5.10.70), netifd may not
+# pass bridge=<dev> to hostapd when radios start or restart.
+# Re-attach AP wlan* interfaces ONLY to their configured network bridge
+# (respecting guest/multi-SSID isolation and skipping STA/client modes).
+
+case "$ACTION:$INTERFACE" in
+	add:wlan*|move:wlan*)
+		/usr/bin/ucode - "$INTERFACE" <<'EOF'
+'use strict';
+import * as fs from 'fs';
+import { cursor } from 'uci';
+
+const iface = ARGV[0];
+let mode = null;
+let nets = [];
+
+// 1. Prefer live ubus wireless status (covers dynamic VAPs like wlan0-1)
+const p = fs.popen('ubus call network.wireless status 2>/dev/null', 'r');
+if (p) {
+	const raw = p.read('all');
+	p.close();
+	try {
+		const st = json(raw);
+		for (let radio in st) {
+			for (let vif in (st[radio]?.interfaces || [])) {
+				if (vif.ifname === iface) {
+					mode = vif.config?.mode || 'ap';
+					const n = vif.config?.network;
+					nets = (type(n) === 'array') ? n : (n ? [ n ] : []);
+					break;
+				}
+			}
+			if (mode !== null)
+				break;
+		}
+	} catch (e) {}
+}
+
+// 2. Fallback to UCI wireless config if ubus has not registered the vif yet
+const ctx = cursor();
+if (mode === null) {
+	ctx.foreach('wireless', 'wifi-iface', (s) => {
+		if (s.ifname === iface) {
+			mode = s.mode || 'ap';
+			const n = s.network;
+			nets = (type(n) === 'array') ? n : (n ? split(n, /\s+/) : []);
+		}
+	});
+}
+
+// Only bridge AP interfaces with an explicit configured network
+if (mode !== 'ap' && mode !== 'ap-vlan')
+	exit(0);
+
+for (let net in nets) {
+	if (!net)
+		continue;
+	const dev = ctx.get('network', net, 'device') || `br-${net}`;
+	if (!fs.stat(`/sys/class/net/${dev}/bridge`))
+		continue;
+	if (fs.stat(`/sys/class/net/${dev}/brif/${iface}`))
+		continue;
+	system(['brctl', 'addif', dev, iface]);
+}
+EOF
+		;;
+esac

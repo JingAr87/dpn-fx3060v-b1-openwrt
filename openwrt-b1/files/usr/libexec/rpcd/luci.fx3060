@@ -1,0 +1,247 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-only
+// rpcd backend for luci-app-fx3060 (D-Link DPN-FX3060V B1 hardware telemetry & control).
+
+'use strict';
+
+import * as fs from 'fs';
+
+function read_trim(path) {
+	const s = fs.readfile(path);
+	return (s != null) ? trim(s) : null;
+}
+
+function parse_wifi_temp(iface) {
+	const s = read_trim(`/proc/net/rtk_wifi6/${iface}/temperature`);
+	if (!s)
+		return null;
+	const m = match(s, /temperature:\s*(-?[0-9]+)/);
+	return m ? int(m[1]) : null;
+}
+
+function parse_flow_stats(path) {
+	const s = read_trim(path);
+	if (!s)
+		return null;
+	const out = { total: 0, tcp: 0, udp: 0, other: 0, overflow: 0 };
+	let m = match(s, /flow usage:\s*([0-9]+)/);
+	if (m) out.total = int(m[1]);
+	m = match(s, /tcp:\s*([0-9]+)/);
+	if (m) out.tcp = int(m[1]);
+	m = match(s, /udp:\s*([0-9]+)/);
+	if (m) out.udp = int(m[1]);
+	m = match(s, /other:\s*([0-9]+)/);
+	if (m) out.other = int(m[1]);
+	m = match(s, /overFlowCnt:\s*([0-9]+)/);
+	if (m) out.overflow = int(m[1]);
+	return out;
+}
+
+function nv_get(key) {
+	const p = fs.popen(sprintf('/usr/libexec/fx3060/glibc /usr/libexec/fx3060/bin/nv getenv %s 2>/dev/null', key), 'r');
+	if (!p)
+		return null;
+	const raw = trim(p.read('all') || '');
+	p.close();
+	const prefix = `${key}=`;
+	if (substr(raw, 0, length(prefix)) == prefix)
+		return substr(raw, length(prefix));
+	return null;
+}
+
+function nv_set(key, val) {
+	const args = [ '/usr/libexec/fx3060/glibc', '/usr/libexec/fx3060/bin/nv', 'setenv', key ];
+	if (val != null)
+		push(args, `${val}`);
+	return system(args) == 0;
+}
+
+function running_bank() {
+	const cmdline = read_trim('/proc/cmdline') || '';
+	if (index(` ${cmdline} `, ' root=31:8 ') >= 0)
+		return 0;
+	if (index(` ${cmdline} `, ' root=31:11 ') >= 0)
+		return 1;
+	return null;
+}
+
+function handle_status() {
+	const soc_raw = read_trim('/sys/class/thermal/thermal_zone0/temp');
+	const soc_c = (soc_raw && match(soc_raw, /^-?[0-9]+$/))
+		? (int(soc_raw) / 1000.0)
+		: null;
+
+	const mask_raw = read_trim('/proc/fc/ctrl/wan_port_mask') || '';
+	const mask_m = match(mask_raw, /(0x[0-9a-fA-F]+)/);
+
+	const lan1_carrier = read_trim('/sys/class/net/lan1/carrier');
+	const lan1_speed = read_trim('/var/run/lan1_speed');
+
+	const ver0 = nv_get('sw_version0');
+	const ver1 = nv_get('sw_version1');
+
+	let ser = { count: 0, last_ts: null, last_radio: null };
+	const ser_raw = read_trim('/tmp/fx3060_ser_stats');
+	if (ser_raw) {
+		const sp = split(ser_raw, /\s+/);
+		if (length(sp) >= 3) {
+			ser = {
+				count: int(sp[0]),
+				last_ts: int(sp[1]),
+				last_radio: sp[2],
+			};
+		}
+	}
+
+	const cpudir = '/sys/devices/system/cpu/cpufreq/policy0';
+	const cur_raw = read_trim(`${cpudir}/cpuinfo_cur_freq`) || read_trim(`${cpudir}/scaling_cur_freq`);
+	const min_raw = read_trim(`${cpudir}/scaling_min_freq`);
+	const max_raw = read_trim(`${cpudir}/scaling_max_freq`);
+	const gov_raw = read_trim(`${cpudir}/scaling_governor`);
+	const avail_raw = read_trim(`${cpudir}/scaling_available_frequencies`);
+	const avail_khz = [];
+	if (avail_raw) {
+		for (let tok in split(avail_raw, /\s+/)) {
+			if (match(tok, /^[0-9]+$/))
+				push(avail_khz, int(tok));
+		}
+	}
+
+	return {
+		cpu: {
+			cur_khz: (cur_raw && match(cur_raw, /^[0-9]+$/)) ? int(cur_raw) : null,
+			min_khz: (min_raw && match(min_raw, /^[0-9]+$/)) ? int(min_raw) : null,
+			max_khz: (max_raw && match(max_raw, /^[0-9]+$/)) ? int(max_raw) : null,
+			governor: gov_raw,
+			avail_khz,
+		},
+		temps: {
+			soc_c: (soc_c != null) ? (int(soc_c * 10 + 0.5) / 10.0) : null,
+			wifi5g_c: parse_wifi_temp('wlan0'),
+			wifi2g_c: parse_wifi_temp('wlan1'),
+		},
+		fc: {
+			wan_port_mask: mask_m ? mask_m[1] : null,
+			hw_flows: parse_flow_stats('/proc/fc/hw_dump/flow_statistic'),
+			sw_flows: parse_flow_stats('/proc/fc/sw_dump/flow_statistic'),
+		},
+		wan_phy: {
+			carrier: (lan1_carrier == '1'),
+			speed_mbps: (lan1_speed && match(lan1_speed, /^[0-9]+$/)) ? int(lan1_speed) : null,
+		},
+		ser,
+		boot: {
+			running_bank: running_bank(),
+			sw_active: nv_get('sw_active'),
+			sw_commit: nv_get('sw_commit'),
+			sw_tryactive: nv_get('sw_tryactive'),
+			sw_version0: ver0,
+			sw_version1: ver1,
+			stock_on_bank0: (ver0 != null && match(ver0, /^DPN-FX3060V_/) != null),
+		},
+	};
+}
+
+function handle_history() {
+	const raw = fs.readfile('/tmp/fx3060_temps.csv');
+	const points = [];
+	if (raw) {
+		for (let line in split(raw, '\n')) {
+			line = trim(line);
+			if (!line)
+				continue;
+			const parts = split(line, ',');
+			if (length(parts) < 5)
+				continue;
+			push(points, {
+				ts: int(parts[0]),
+				up: int(parts[1]),
+				soc: length(parts[2]) ? +parts[2] : null,
+				w5: length(parts[3]) ? int(parts[3]) : null,
+				w2: length(parts[4]) ? int(parts[4]) : null,
+			});
+		}
+	}
+	return { points };
+}
+
+function handle_flush_flows() {
+	const ok = fs.writefile('/proc/fc/ctrl/flow_flush', '1\n') != null;
+	return { ok };
+}
+
+function handle_apply() {
+	const rc = system([ '/usr/libexec/fx3060/hw-init', 'reload' ]);
+	return { ok: (rc == 0), rc };
+}
+
+function handle_set_cpu_freq() {
+	const raw = fs.stdin.read('all') || '';
+	let req = {};
+	try { req = json(raw) || {}; } catch (e) { req = {}; }
+	const freq = int(req.freq_khz);
+	if (!freq || freq < 100000)
+		return { ok: false, error: 'Invalid freq_khz' };
+
+	const cpudir = '/sys/devices/system/cpu/cpufreq/policy0';
+	const avail_raw = read_trim(`${cpudir}/scaling_available_frequencies`) || '';
+	let allowed = false;
+	for (let tok in split(avail_raw, /\s+/)) {
+		if (match(tok, /^[0-9]+$/) && int(tok) == freq) {
+			allowed = true;
+			break;
+		}
+	}
+	if (!allowed)
+		return { ok: false, error: `Frequency ${freq} kHz is not in scaling_available_frequencies` };
+
+	const ok = fs.writefile(`${cpudir}/scaling_setspeed`, `${freq}\n`) != null;
+	const cur_raw = read_trim(`${cpudir}/cpuinfo_cur_freq`) || read_trim(`${cpudir}/scaling_cur_freq`);
+	const cur_khz = (cur_raw && match(cur_raw, /^[0-9]+$/)) ? int(cur_raw) : null;
+	return { ok: ok && (cur_khz == freq), requested_khz: freq, cur_khz };
+}
+
+function handle_boot_stock() {
+	const ver0 = nv_get('sw_version0');
+	if (!ver0 || !match(ver0, /^DPN-FX3060V_/))
+		return { ok: false, error: 'Bank 0 does not contain Stock D-Link firmware' };
+
+	fs.mkdir('/var/run');
+	if (!nv_set('sw_active', '0') || !nv_set('sw_commit', '0') || !nv_set('sw_tryactive', '2'))
+		return { ok: false, error: 'Failed to update U-Boot boot environment' };
+
+	system([ '/bin/sh', '-c', '(sleep 1; sync; reboot) >/dev/null 2>&1 &' ]);
+	return { ok: true, target_bank: 0, version: ver0 };
+}
+
+const cmd = ARGV[0];
+if (cmd == 'list') {
+	printf('%J\n', {
+		status: {},
+		history: {},
+		flush_flows: {},
+		apply: {},
+		set_cpu_freq: { freq_khz: 1000000 },
+		boot_stock: {},
+	});
+} else if (cmd == 'call') {
+	const method = ARGV[1];
+	let res;
+	if (method == 'status')
+		res = handle_status();
+	else if (method == 'history')
+		res = handle_history();
+	else if (method == 'flush_flows')
+		res = handle_flush_flows();
+	else if (method == 'apply')
+		res = handle_apply();
+	else if (method == 'set_cpu_freq')
+		res = handle_set_cpu_freq();
+	else if (method == 'boot_stock')
+		res = handle_boot_stock();
+	else
+		res = { error: 'unknown method' };
+	printf('%J\n', res);
+} else {
+	exit(1);
+}

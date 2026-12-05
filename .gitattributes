@@ -1,0 +1,9 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.conf text eol=lf
+*.md text eol=lf
+openwrt-b1/files/** text eol=lf
+openwrt-b1/firmware/** text eol=lf
+openwrt-b1/scripts/** text eol=lf
+openwrt-b1/tests/** text eol=lf

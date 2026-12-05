@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Board defaults for D-Link DPN-FX3060V (B1) pure native Path B:
+#   - WAN: 2.5GbE RTL8221B (Switch Port 4 -> lan1), easily reassignable in LuCI/UCI
+#   - LAN: 3x 1GbE (Switch Ports 1-3 -> lan2, lan3, lan4) bridged in br-lan
+
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+ucidef_set_interfaces_lan_wan "lan2 lan3 lan4" "lan1"
+
+board_config_flush
+
+exit 0

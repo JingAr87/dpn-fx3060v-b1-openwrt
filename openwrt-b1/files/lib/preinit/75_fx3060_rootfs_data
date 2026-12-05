@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Preinit: create & maintain UBIFS overlay volume `rootfs_data` at explicit
+# high UBI vol ID 120 so gluebi mtd8 (ubi_r0 / root=31:8) and mtd11 (ubi_r1 /
+# root=31:11) never shift. Caps volume at FX3060_DATA_MAX_MB (default 32 MiB)
+# so ~60 MiB of free PEBs remain untouched on ubi0.
+
+fx3060_rootfs_data() {
+	[ -r /etc/fx3060_release ] && . /etc/fx3060_release
+
+	local sys_ubi="${FX3060_SYS_UBI:-/sys/class/ubi}"
+	local ubimkvol_cmd="${FX3060_UBIMKVOL_CMD:-/usr/libexec/fx3060/glibc /usr/libexec/fx3060/bin/ubimkvol}"
+	local vol="${FX3060_DATA_VOL:-rootfs_data}"
+	local vol_id="${FX3060_DATA_ID:-120}"
+	local max_mb="${FX3060_DATA_MAX_MB:-32}"
+	local reserve="${FX3060_DATA_RESERVE_PEBS:-16}"
+	local mnt="${FX3060_DATA_MNT:-/tmp/.fx3060_overlay_init}"
+	local found=0 d avail leb max_bytes size_bytes usable_pebs maj min
+
+	for d in "$sys_ubi"/ubi0_*; do
+		[ -f "$d/name" ] || continue
+		if [ "$(cat "$d/name" 2>/dev/null)" = "$vol" ]; then
+			found=1
+			break
+		fi
+	done
+
+	if [ "$found" = "0" ]; then
+		avail=$(cat "$sys_ubi/ubi0/avail_eraseblocks" 2>/dev/null)
+		leb=$(cat "$sys_ubi/ubi0/eraseblock_size" 2>/dev/null)
+		[ -n "$avail" ] && [ -n "$leb" ] || return 0
+		if [ "$avail" -le $((reserve + 16)) ]; then
+			echo "- fx3060: insufficient free PEBs ($avail) for $vol -"
+			return 0
+		fi
+		usable_pebs=$((avail - reserve))
+		size_bytes=$((usable_pebs * leb))
+		max_bytes=$((max_mb * 1024 * 1024))
+		if [ "$max_mb" -gt 0 ] && [ "$size_bytes" -gt "$max_bytes" ]; then
+			# Align down to exact LEB multiple
+			size_bytes=$(( (max_bytes / leb) * leb ))
+		fi
+		echo "- fx3060: creating UBI vol $vol (id=$vol_id, $((size_bytes / 1048576)) MiB) -"
+		$ubimkvol_cmd /dev/ubi0 -n "$vol_id" -N "$vol" -s "$size_bytes" || return 0
+		# Ensure char device node exists in preinit's tmpfs /dev so fstools'
+		# mount_root (`mount -t ubifs /dev/ubi0_<id>`) succeeds on first boot.
+		if [ ! -c "/dev/ubi0_${vol_id}" ] && [ -r "$sys_ubi/ubi0_${vol_id}/dev" ]; then
+			IFS=: read -r maj min < "$sys_ubi/ubi0_${vol_id}/dev"
+			[ -n "$maj" ] && [ -n "$min" ] && mknod "/dev/ubi0_${vol_id}" c "$maj" "$min" 2>/dev/null || true
+		fi
+		mkdir -p "$mnt"
+		mount -t ubifs "ubi0:${vol}" "$mnt" && umount "$mnt"
+	fi
+
+	mkdir -p "$mnt"
+	mount -t ubifs "ubi0:${vol}" "$mnt" 2>/dev/null || return 0
+	if [ -f "$mnt/.fx3060_wipe" ]; then
+		echo "- fx3060: resetting overlay ($vol) -"
+		if [ -f "$mnt/.fx3060_keep.tgz" ]; then
+			gzip -dc "$mnt/.fx3060_keep.tgz" > /tmp/sysupgrade.tar 2>/dev/null || true
+		fi
+		rm -rf "${mnt:?}"/* "$mnt"/.[!.]* 2>/dev/null || true
+		sync
+	fi
+	umount "$mnt" 2>/dev/null || true
+}
+
+boot_hook_add preinit_main fx3060_rootfs_data

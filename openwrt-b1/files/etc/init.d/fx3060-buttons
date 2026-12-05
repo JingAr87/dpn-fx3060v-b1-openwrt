@@ -1,0 +1,14 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Supervise /usr/libexec/fx3060/buttons.uc under procd.
+
+START=96
+USE_PROCD=1
+
+start_service() {
+	[ -c /dev/input/event0 ] || return 0
+	procd_open_instance
+	procd_set_param command /usr/bin/ucode /usr/libexec/fx3060/buttons.uc
+	procd_set_param respawn 3600 5 5
+	procd_close_instance
+}

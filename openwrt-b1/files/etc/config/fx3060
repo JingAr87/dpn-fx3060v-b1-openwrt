@@ -1,0 +1,47 @@
+config hw 'hw'
+	# Print hardware driver bring-up progress to /dev/console (1) or /tmp/log/fx3060-hw.log (0)
+	option console '1'
+	# Realtek FleetConntrack hardware NAT offload (/proc/fc/ctrl/hwnat):
+	#   0 - pure Linux CPU forwarding + native iptables/fw3
+	#   1 - hardware-offloaded line-rate 2.5G + Wi-Fi forwarding (verified IPv4/IPv6)
+	option hwnat '1'
+	# FleetConntrack WAN port bitmask: 'auto' derives from UCI network.wan.device
+	# (lan1=0x10, lan2=0x02, lan3=0x04, lan4=0x08), or set an explicit hex mask.
+	option wan_port_mask 'auto'
+	# Switch ports bridged into br-lan: 'auto' bridges all lan1..lan4 except WAN,
+	# or set an explicit space-separated list (e.g. 'lan2 lan3 lan4').
+	option lan_ports 'auto'
+	# Apply 4-core RPS steering (rps_cpus=b, rps_flow_cnt=4096) on lan1..lan4
+	option rps '1'
+	# Power down unused SoC blocks (PE1 offload CPU, PCIe2, 10G XFI SerDes)
+	option power_save '1'
+	# Boot CPU frequency in kHz (stock safe range 400000..1200000; >1200000 is runtime-only)
+	option cpu_freq '1000000'
+
+config wifi 'wlan0'
+	option ofdma_enable '1'
+	option txbf '1'
+	option txbf_auto_snd '1'
+	option txbf_mu '0'
+	option twt_enable '0'
+	option ldpc '1'
+	option stbc '3'
+	option ampdu '1'
+	option amsdu '0'
+	option powerpercent '100'
+	option tx_mode '2'
+	option antdiv '0'
+
+config wifi 'wlan1'
+	option ofdma_enable '1'
+	option txbf '1'
+	option txbf_auto_snd '1'
+	option txbf_mu '0'
+	option twt_enable '0'
+	option ldpc '1'
+	option stbc '3'
+	option ampdu '1'
+	option amsdu '0'
+	option powerpercent '100'
+	option tx_mode '2'
+	option antdiv '0'

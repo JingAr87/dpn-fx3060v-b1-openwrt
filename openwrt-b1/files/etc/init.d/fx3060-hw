@@ -1,0 +1,20 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Load D-Link DPN-FX3060V (B1) hardware drivers and apply factory calibration
+# synchronously before netifd, firewall, and wpad start.
+
+START=11
+STOP=89
+USE_PROCD=1
+
+start_service() {
+	/usr/libexec/fx3060/hw-init start
+}
+
+reload_service() {
+	/usr/libexec/fx3060/hw-init reload
+}
+
+service_triggers() {
+	procd_add_reload_trigger fx3060
+}

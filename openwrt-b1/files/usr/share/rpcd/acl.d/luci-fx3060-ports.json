@@ -1,0 +1,15 @@
+{
+	"luci-mod-status-index-ports": {
+		"description": "Grant access to port status display and RTL8221B external PHY speed",
+		"read": {
+			"file": {
+				"/var/run/lan1_speed": [ "read" ],
+				"/tmp/run/lan1_speed": [ "read" ]
+			},
+			"ubus": {
+				"file": [ "read" ],
+				"luci": [ "getBuiltinEthernetPorts" ]
+			}
+		}
+	}
+}

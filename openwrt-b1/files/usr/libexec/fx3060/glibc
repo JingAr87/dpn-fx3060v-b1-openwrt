@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Run a standalone stock glibc helper binary (nv, diag, iwpriv, ubiupdatevol,
+# ubimkvol) directly against /usr/libexec/fx3060/lib without any chroot.
+
+FX_LIBEXEC="${FX_LIBEXEC:-/usr/libexec/fx3060}"
+exec "$FX_LIBEXEC/lib/ld-linux-aarch64.so.1" --library-path "$FX_LIBEXEC/lib" "$@"

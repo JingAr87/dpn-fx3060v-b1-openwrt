@@ -1,0 +1,139 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Dual-bank A/B management & hardware verification utility for DPN-FX3060V (B1).
+#
+# Usage:
+#   fx3060-boot status             Show running bank, U-Boot flags, versions, and stock guard
+#   fx3060-boot hw                 Show expected vs live switch PHY ID fingerprint
+#   fx3060-boot try <0|1>          Schedule one-shot trial boot (60s HW watchdog)
+#   fx3060-boot commit <0|1>       Permanently select default boot bank (clears trial)
+
+set -eu
+
+[ -r /etc/fx3060_release ] && . /etc/fx3060_release
+
+CMDLINE="${FX3060_CMDLINE:-/proc/cmdline}"
+DIAG_CMD="${FX3060_DIAG_CMD:-/usr/bin/diag}"
+
+nv_run() {
+	if [ -n "${FX3060_NV_CMD:-}" ]; then
+		$FX3060_NV_CMD "$@"
+	else
+		mkdir -p /var/run 2>/dev/null || true
+		/usr/libexec/fx3060/glibc /usr/libexec/fx3060/bin/nv "$@"
+	fi
+}
+
+running_bank() {
+	case " $(cat "$CMDLINE" 2>/dev/null) " in
+		*" root=31:8 "*)  echo 0 ;;
+		*" root=31:11 "*) echo 1 ;;
+		*) echo "unknown" ;;
+	esac
+}
+
+nv_get() {
+	nv_run getenv "$1" 2>/dev/null | sed -n "s/^$1=//p"
+}
+
+live_phy_ids() {
+	p=0
+	out=""
+	while [ "$p" -le 6 ]; do
+		r=$(
+			for reg in 2 3; do
+				$DIAG_CMD rt_port get phy-reg port "$p" page 0 register "$reg" 2>/dev/null
+			done | sed -n 's/.*Register [23]: 0x\([0-9A-Fa-f][0-9A-Fa-f]*\).*/\1/p' | tr -d '\n' | tr 'A-F' 'a-f'
+		)
+		[ "${#r}" -eq 8 ] || return 1
+		out="$out${out:+ }$r"
+		p=$((p + 1))
+	done
+	echo "$out"
+}
+
+cmd_status() {
+	cur=$(running_bank)
+	sw_active=$(nv_get sw_active)
+	sw_commit=$(nv_get sw_commit)
+	sw_try=$(nv_get sw_tryactive)
+	sw_upd=$(nv_get sw_updater)
+	v0=$(nv_get sw_version0)
+	v1=$(nv_get sw_version1)
+
+	echo "Model:        ${FX3060_MODEL:-D-Link DPN-FX3060V (B1)}"
+	echo "Running bank: $cur (from $CMDLINE)"
+	echo "sw_active:    ${sw_active:-<unset>}"
+	echo "sw_commit:    ${sw_commit:-<unset>}"
+	echo "sw_tryactive: ${sw_try:-<unset>} (2=disabled)"
+	echo "sw_updater:   ${sw_upd:-<empty>}"
+	echo "Bank 0:       ${v0:-<unknown>}"
+	echo "Bank 1:       ${v1:-<unknown>}"
+
+	stock_ok=0
+	for pair in "0:$v0" "1:$v1"; do
+		b="${pair%%:*}"
+		v="${pair#*:}"
+		if printf '%s\n' "$v" | grep -Eq "${FX3060_STOCK_MATCH:-^DPN-FX3060V_V2\.}"; then
+			echo "[ OK ] bank $b preserves stock firmware ($v)"
+			stock_ok=1
+		fi
+	done
+	if [ "$stock_ok" = "0" ]; then
+		echo "[WARN] no bank holds stock firmware matching ${FX3060_STOCK_MATCH:-^DPN-FX3060V_V2\.}"
+		return 1
+	fi
+}
+
+cmd_hw() {
+	want="${FX3060_PHY_IDS:-unknown}"
+	echo "Expected PHY IDs: $want"
+	if got=$(live_phy_ids); then
+		echo "Live PHY IDs:     $got"
+		if [ "$got" = "$want" ]; then
+			echo "[ OK ] hardware fingerprint matches"
+			return 0
+		else
+			echo "[FAIL] hardware fingerprint mismatch"
+			return 1
+		fi
+	else
+		echo "Live PHY IDs:     <unavailable>"
+		return 1
+	fi
+}
+
+cmd_try() {
+	target="${1:-}"
+	case "$target" in
+		0|1) ;;
+		*) echo "usage: fx3060-boot try <0|1>" >&2; exit 1 ;;
+	esac
+	nv_run setenv sw_updater openwrt
+	nv_run setenv sw_tryactive "$target"
+	echo "Scheduled one-shot trial boot to bank $target (60s watchdog). Run 'reboot' to test."
+}
+
+cmd_commit() {
+	target="${1:-}"
+	case "$target" in
+		0|1) ;;
+		*) echo "usage: fx3060-boot commit <0|1>" >&2; exit 1 ;;
+	esac
+	nv_run setenv sw_commit "$target"
+	nv_run setenv sw_active "$target"
+	nv_run setenv sw_tryactive 2
+	nv_run setenv sw_updater
+	echo "Committed default boot bank to $target."
+}
+
+case "${1:-status}" in
+	status) cmd_status ;;
+	hw) cmd_hw ;;
+	try) cmd_try "${2:-}" ;;
+	commit) cmd_commit "${2:-}" ;;
+	*)
+		echo "usage: fx3060-boot [status|hw|try <0|1>|commit <0|1>]" >&2
+		exit 1
+		;;
+esac

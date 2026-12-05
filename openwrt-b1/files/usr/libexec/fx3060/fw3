@@ -1,0 +1,25 @@
+#!/bin/sh
+# Wrapper around OpenWrt fw3 for stock 5.10.70 kernels lacking CONFIG_IP6_NF_TARGET_REJECT.
+# fw3 unconditionally emits `-j REJECT` rules in its IPv6 filter table, causing ip6tc_commit()
+# to abort and leave IPv6 INPUT/FORWARD/OUTPUT policies at DROP with empty chains.
+
+case " $* " in
+	*" start "*|*" reload "*|*" restart "*)
+		/sbin/fw3.bin "$@"
+		rc=$?
+		for t in filter mangle raw; do
+			ip6tables -t "$t" -F 2>/dev/null
+			ip6tables -t "$t" -X 2>/dev/null
+		done
+		/sbin/fw3.bin -6 print 2>/dev/null | sed 's/-j REJECT.*/-j DROP/' | sh >/dev/null 2>&1
+		rc6=$?
+		if [ "$rc6" -eq 0 ] && iptables -L zone_lan_input >/dev/null 2>&1; then
+			exit 0
+		fi
+		[ "$rc" -ne 0 ] && exit "$rc"
+		exit "$rc6"
+		;;
+	*)
+		exec /sbin/fw3.bin "$@"
+		;;
+esac

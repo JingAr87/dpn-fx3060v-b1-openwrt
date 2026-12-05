@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Preinit: reconcile U-Boot A/B trial-boot variables on Realtek Taurus.
+#
+# On Taurus U-Boot 2020.01, `saveenv` inside `boot_by_tryactive` / `set_act*`
+# does not persist to SPI-NAND. Reconcile sw_tryactive=2 (when booting the
+# trial bank) and sw_active=<running bank> via standalone nv so:
+#   - a crash before preinit still falls back,
+#   - a crash after preinit but before S95fx3060-commit falls back cleanly,
+#   - S95fx3060-commit sees accurate sw_active and commits sw_commit on good boot.
+
+fx3060_bootenv() {
+	local cmdline="${FX3060_CMDLINE:-/proc/cmdline}"
+	local nv_cmd="${FX3060_NV_CMD:-/usr/libexec/fx3060/glibc /usr/libexec/fx3060/bin/nv}"
+	local var_run="${FX3060_VAR_RUN:-/var/run}"
+	local bank tryactive active
+
+	case " $(cat "$cmdline" 2>/dev/null) " in
+		*" root=31:8 "*)  bank=0 ;;
+		*" root=31:11 "*) bank=1 ;;
+		*) return 0 ;;
+	esac
+
+	[ -n "${FX3060_NV_CMD:-}" ] || [ -x /usr/libexec/fx3060/bin/nv ] || return 0
+
+	# nv acquires /var/run/rtknv.lock before touching mtd1/mtd2
+	mkdir -p "$var_run"
+
+	tryactive=$($nv_cmd getenv sw_tryactive 2>/dev/null | sed -n 's/^sw_tryactive=//p')
+	active=$($nv_cmd getenv sw_active 2>/dev/null | sed -n 's/^sw_active=//p')
+
+	if [ "$tryactive" = "$bank" ]; then
+		echo "- fx3060: clearing trial boot flag (bank $bank) -"
+		$nv_cmd setenv sw_tryactive 2 >/dev/null 2>&1 || true
+	fi
+
+	if [ -n "$active" ] && [ "$active" != "$bank" ]; then
+		echo "- fx3060: syncing sw_active=$bank (was '$active') -"
+		$nv_cmd setenv sw_active "$bank" >/dev/null 2>&1 || true
+	fi
+}
+
+boot_hook_add preinit_main fx3060_bootenv

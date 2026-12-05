@@ -1,0 +1,38 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Lightweight RAM-only temperature ring-buffer logger for luci-app-fx3060.
+# Appends epoch,uptime_s,soc_c,wifi5g_c,wifi2g_c every 60s to /tmp/fx3060_temps.csv
+# (capped at 1440 samples = 24 hours, ~35 KB in tmpfs, zero flash wear).
+
+LOG="${FX3060_TEMP_LOG:-/tmp/fx3060_temps.csv}"
+INTERVAL="${FX3060_TEMP_INTERVAL:-60}"
+MAX_LINES="${FX3060_TEMP_MAX:-1440}"
+
+read_wifi_temp() {
+	local f="/proc/net/rtk_wifi6/$1/temperature"
+	[ -r "$f" ] || return 0
+	sed -n 's/.*temperature:[[:space:]]*\(-\{0,1\}[0-9][0-9]*\).*/\1/p' "$f" 2>/dev/null | head -n 1
+}
+
+sample_once() {
+	local now up soc_raw soc w0 w1 lines
+	now=$(date +%s)
+	up=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || echo 0)
+	soc=""
+	if [ -r /sys/class/thermal/thermal_zone0/temp ]; then
+		soc_raw=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
+		[ -n "$soc_raw" ] && soc=$(awk -v t="$soc_raw" 'BEGIN { printf "%.1f", t / 1000.0 }')
+	fi
+	w0=$(read_wifi_temp wlan0)
+	w1=$(read_wifi_temp wlan1)
+	printf '%s,%s,%s,%s,%s\n' "$now" "$up" "$soc" "$w0" "$w1" >> "$LOG"
+	lines=$(wc -l < "$LOG" 2>/dev/null || echo 0)
+	if [ "$lines" -gt "$MAX_LINES" ]; then
+		tail -n "$MAX_LINES" "$LOG" > "${LOG}.tmp" && mv -f "${LOG}.tmp" "$LOG"
+	fi
+}
+
+while :; do
+	sample_once
+	sleep "$INTERVAL"
+done

@@ -1,0 +1,30 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Late-boot U-Boot A/B trial-boot commit (replaces stock rc35/fw_loaded.sh).
+# Runs after netifd, firewall, dnsmasq, dropbear, and uhttpd are up so a broken
+# trial image still falls back to untouched Stock Bank 0 via the 60s HW watchdog.
+
+START=95
+
+start() {
+	local cmdline="${FX3060_CMDLINE:-/proc/cmdline}"
+	local nv_cmd="${FX3060_NV_CMD:-/usr/bin/nv}"
+	local bank updater
+
+	case " $(cat "$cmdline" 2>/dev/null) " in
+		*" root=31:8 "*)  bank=0 ;;
+		*" root=31:11 "*) bank=1 ;;
+		*) return 0 ;;
+	esac
+
+	[ -n "${FX3060_NV_CMD:-}" ] || [ -x "$nv_cmd" ] || return 0
+
+	updater=$($nv_cmd getenv sw_updater 2>/dev/null | sed -n 's/^sw_updater=//p')
+	[ -n "$updater" ] || return 0
+
+	logger -t fx3060-commit "committing trial boot on bank $bank (sw_updater=$updater)"
+	$nv_cmd setenv sw_commit "$bank" >/dev/null 2>&1 || true
+	$nv_cmd setenv sw_active "$bank" >/dev/null 2>&1 || true
+	$nv_cmd setenv sw_tryactive 2 >/dev/null 2>&1 || true
+	$nv_cmd setenv sw_updater >/dev/null 2>&1 || true
+}

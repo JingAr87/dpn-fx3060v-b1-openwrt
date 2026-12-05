@@ -1,0 +1,152 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# First-boot UCI defaults for D-Link DPN-FX3060V (B1) pure native Path B.
+
+while uci -q delete system.@led[0]; do :; done
+
+uci -q batch <<'EOF'
+set system.@system[0].hostname='DPN-FX3060V-B1'
+
+# Front-panel LED defaults (verified interactively on B1 hardware):
+#   LED_PWR_G   -> Power (green)     LED_PPP_G   -> Internet (green)
+#   LED_EPHY0   -> 2.5GE (green)     LED_EPHY1..3 -> LAN2..LAN4 (green)
+#   LED_LOS     -> LOS (red)         LED_PON     -> PON (green)
+#   LED_FXS     -> TEL (green)       LED_FXS_NET -> VOIP (green)
+#   LED_WPS_G   -> WPS (green)
+# (2.4G / 5G Wi-Fi LEDs are hardware-driven by rtk_wifi6; LED_8221B_P4_* & LED_FXS1 unpopulated.)
+set system.led_power=led
+set system.led_power.name='Power'
+set system.led_power.sysfs='LED_PWR_G'
+set system.led_power.trigger='default-on'
+set system.led_power.default='1'
+
+set system.led_wan=led
+set system.led_wan.name='Internet'
+set system.led_wan.sysfs='LED_PPP_G'
+set system.led_wan.trigger='netdev'
+set system.led_wan.dev='lan1'
+add_list system.led_wan.mode='link'
+add_list system.led_wan.mode='tx'
+add_list system.led_wan.mode='rx'
+
+set system.led_lan1=led
+set system.led_lan1.name='2.5GE'
+set system.led_lan1.sysfs='LED_EPHY0'
+set system.led_lan1.trigger='netdev'
+set system.led_lan1.dev='lan1'
+add_list system.led_lan1.mode='link'
+add_list system.led_lan1.mode='tx'
+add_list system.led_lan1.mode='rx'
+
+set system.led_lan2=led
+set system.led_lan2.name='LAN2'
+set system.led_lan2.sysfs='LED_EPHY1'
+set system.led_lan2.trigger='netdev'
+set system.led_lan2.dev='lan2'
+add_list system.led_lan2.mode='link'
+add_list system.led_lan2.mode='tx'
+add_list system.led_lan2.mode='rx'
+
+set system.led_lan3=led
+set system.led_lan3.name='LAN3'
+set system.led_lan3.sysfs='LED_EPHY2'
+set system.led_lan3.trigger='netdev'
+set system.led_lan3.dev='lan3'
+add_list system.led_lan3.mode='link'
+add_list system.led_lan3.mode='tx'
+add_list system.led_lan3.mode='rx'
+
+set system.led_lan4=led
+set system.led_lan4.name='LAN4'
+set system.led_lan4.sysfs='LED_EPHY3'
+set system.led_lan4.trigger='netdev'
+set system.led_lan4.dev='lan4'
+add_list system.led_lan4.mode='link'
+add_list system.led_lan4.mode='tx'
+add_list system.led_lan4.mode='rx'
+
+set system.led_los=led
+set system.led_los.name='LOS'
+set system.led_los.sysfs='LED_LOS'
+set system.led_los.trigger='none'
+set system.led_los.default='0'
+
+set system.led_pon=led
+set system.led_pon.name='PON'
+set system.led_pon.sysfs='LED_PON'
+set system.led_pon.trigger='none'
+set system.led_pon.default='0'
+
+set system.led_tel=led
+set system.led_tel.name='TEL'
+set system.led_tel.sysfs='LED_FXS'
+set system.led_tel.trigger='none'
+set system.led_tel.default='0'
+
+set system.led_voip=led
+set system.led_voip.name='VOIP'
+set system.led_voip.sysfs='LED_FXS_NET'
+set system.led_voip.trigger='none'
+set system.led_voip.default='0'
+
+set system.led_wps=led
+set system.led_wps.name='WPS'
+set system.led_wps.sysfs='LED_WPS_G'
+set system.led_wps.trigger='none'
+set system.led_wps.default='0'
+
+commit system
+
+set dropbear.@dropbear[0].Interface='lan'
+commit dropbear
+
+set uhttpd.main.rfc1918_filter='0'
+commit uhttpd
+
+# Keep both Taurus L3QM CPU ports permanently UP under netifd:
+#   cpu_eth0 (eth0) = CPU 0 / L3FE-LAN RX ring (required by ca-ne to open lan1..lan4)
+#   cpu_nas0 (nas0) = CPU 1 / L3FE-WAN RX ring (required to drain WAN port RX)
+# Stock 5.10.70 has CONFIG_BRIDGE_VLAN_FILTERING=n, so OpenWrt 25.12 netifd
+# fails RTM_NEWLINK bridge creation with DEVICE_CLAIM_FAILED. Remove the netifd
+# bridge device section so netifd claims br-lan as an external netdev created
+# via brctl by /etc/hotplug.d/iface/00-fx3060-cpu once cpu_eth0 is UP.
+delete network.@device[0]
+set network.cpu_eth0=interface
+set network.cpu_eth0.device='eth0'
+set network.cpu_eth0.proto='none'
+set network.cpu_nas0=interface
+set network.cpu_nas0.device='nas0'
+set network.cpu_nas0.proto='none'
+commit network
+
+# Stock 5.10.70 has CONFIG_IP_NF_TARGET_REJECT=y but lacks CONFIG_IP6_NF_TARGET_REJECT;
+# use DROP on defaults and WAN input/forward so fw3 loads cleanly on IPv4 & IPv6.
+set firewall.@defaults[0].synflood_protect='1'
+set firewall.@defaults[0].input='DROP'
+set firewall.@defaults[0].output='ACCEPT'
+set firewall.@defaults[0].forward='DROP'
+set firewall.@zone[1].input='DROP'
+set firewall.@zone[1].output='ACCEPT'
+set firewall.@zone[1].forward='DROP'
+set firewall.@zone[1].masq='1'
+set firewall.@zone[1].mtu_fix='1'
+commit firewall
+
+# Enable IPv6 hybrid/relay on lan + wan6 so LAN/Wi-Fi clients get IPv6 both
+# when upstream delegates a PD prefix (server) and when only /64 SLAAC exists (relay).
+set dhcp.lan.ra='hybrid'
+set dhcp.lan.dhcpv6='hybrid'
+set dhcp.lan.ndp='hybrid'
+set dhcp.wan6=dhcp
+set dhcp.wan6.interface='wan6'
+set dhcp.wan6.master='1'
+set dhcp.wan6.ra='relay'
+set dhcp.wan6.dhcpv6='relay'
+set dhcp.wan6.ndp='relay'
+commit dhcp
+EOF
+
+# Taurus 4-core RPS is configured by /etc/init.d/fx3060-hw
+/etc/init.d/packet_steering disable 2>/dev/null || true
+
+exit 0

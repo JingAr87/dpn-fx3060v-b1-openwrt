@@ -1,0 +1,412 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Pure native Path B hardware initialization for D-Link DPN-FX3060V (B1):
+#   - Mounts ubi0:ubi_Config at /config (for libscfg /config/scfg.txt & config_hs.xml)
+#   - Loads minimal 5.10.70 drivers: ca-rtk, fc_8277c, fc_mgr, rtl8221b, extGphy, rtk_wifi6
+#   - Replays per-unit factory RF calibration & MAC addresses from /config/config_hs.xml
+#   - Powers up 2.5GbE RTL8221B (Port 4 -> lan1) and 1GbE Ports 1..3 (-> lan2..lan4)
+#   - Configures LED netdev triggers, FleetConntrack hwnat, 4-core RPS, and SoC power-saving
+#   - Bootstraps UCI /etc/config/wireless with factory MACs & country on first boot
+
+DONE_FLAG="/tmp/.fx3060_hw_done"
+LOG="/tmp/log/fx3060-hw.log"
+FACTORY_UC="${FX3060_FACTORY_UC:-/usr/libexec/fx3060/factory-config.uc}"
+IWPRIV_CMD="${FX3060_IWPRIV_CMD:-/usr/bin/iwpriv}"
+DIAG_CMD="${FX3060_DIAG_CMD:-/usr/bin/diag}"
+UCI_CMD="${FX3060_UCI_CMD:-uci}"
+WIFI_CMD="${FX3060_WIFI_CMD:-wifi}"
+WIRELESS_CFG="${FX3060_WIRELESS_CFG:-/etc/config/wireless}"
+WIRELESS_DONE="${FX3060_WIRELESS_DONE:-/etc/fx3060/.wireless_bootstrapped}"
+
+console=1
+hwnat=1
+wan_port_mask="auto"
+lan_ports="auto"
+rps=1
+power_save=1
+cpu_freq="1000000"
+CPUFREQ_DIR="${FX3060_CPUFREQ_DIR:-/sys/devices/system/cpu/cpufreq/policy0}"
+CPUFREQ_BOOT_MAX_KHZ=1200000
+
+if [ -r "${FX3060_LIB_FUNCTIONS:-/lib/functions.sh}" ]; then
+	# shellcheck disable=SC1090
+	. "${FX3060_LIB_FUNCTIONS:-/lib/functions.sh}"
+	config_load fx3060
+	config_get_bool console hw console 1
+	config_get_bool hwnat hw hwnat 1
+	config_get wan_port_mask hw wan_port_mask auto
+	config_get lan_ports hw lan_ports auto
+	config_get_bool rps hw rps 1
+	config_get_bool power_save hw power_save 1
+	config_get cpu_freq hw cpu_freq 1000000
+fi
+
+mkdir -p /tmp/log /var/run 2>/dev/null || true
+
+rc_out() {
+	if [ "$console" = "1" ]; then
+		echo /dev/console
+	else
+		echo "$LOG"
+	fi
+}
+
+resolve_wan_dev() {
+	local dev
+	dev=$("$UCI_CMD" -q get network.wan.device 2>/dev/null || true)
+	dev="${dev%%.*}"
+	case "$dev" in
+		lan1|lan2|lan3|lan4) echo "$dev" ;;
+		*) echo "lan1" ;;
+	esac
+}
+
+resolve_wan_mask() {
+	if [ -n "$wan_port_mask" ] && [ "$wan_port_mask" != "auto" ]; then
+		echo "$wan_port_mask"
+		return 0
+	fi
+	case "$(resolve_wan_dev)" in
+		lan1) echo "0x10" ;;
+		lan2) echo "0x02" ;;
+		lan3) echo "0x04" ;;
+		lan4) echo "0x08" ;;
+		*)    echo "0x10" ;;
+	esac
+}
+
+resolve_lan_ports() {
+	local wdev out="" p
+	if [ -n "$lan_ports" ] && [ "$lan_ports" != "auto" ]; then
+		echo "$lan_ports"
+		return 0
+	fi
+	wdev=$(resolve_wan_dev)
+	for p in lan1 lan2 lan3 lan4; do
+		[ "$p" = "$wdev" ] && continue
+		out="${out:+$out }$p"
+	done
+	echo "$out"
+}
+
+apply_br_lan() {
+	local want p
+	want=$(resolve_lan_ports)
+	[ -d /sys/class/net/br-lan ] || brctl addbr br-lan 2>/dev/null || true
+	for p in lan1 lan2 lan3 lan4; do
+		[ -d "/sys/class/net/$p" ] || continue
+		case " $want " in
+			*" $p "*)
+				ip link set "$p" up 2>/dev/null || true
+				[ -d "/sys/class/net/br-lan/brif/$p" ] || brctl addif br-lan "$p" 2>/dev/null || true
+				;;
+			*)
+				[ -d "/sys/class/net/br-lan/brif/$p" ] && brctl delif br-lan "$p" 2>/dev/null || true
+				;;
+		esac
+	done
+	ip link set br-lan up 2>/dev/null || true
+}
+
+apply_cpu_freq() {
+	local target avail
+	[ -w "$CPUFREQ_DIR/scaling_setspeed" ] || return 0
+	case "$cpu_freq" in
+		''|*[!0-9]*) return 0 ;;
+	esac
+	target="$cpu_freq"
+	# Safety cap: never apply experimental overclock frequencies (>1200 MHz) from persistent UCI config
+	if [ "$target" -gt "$CPUFREQ_BOOT_MAX_KHZ" ]; then
+		target="$CPUFREQ_BOOT_MAX_KHZ"
+	fi
+	if [ -r "$CPUFREQ_DIR/scaling_available_frequencies" ]; then
+		avail=$(cat "$CPUFREQ_DIR/scaling_available_frequencies" 2>/dev/null || true)
+		case " $avail " in
+			*" $target "*) ;;
+			*) return 0 ;;
+		esac
+	fi
+	echo "$target" > "$CPUFREQ_DIR/scaling_setspeed" 2>/dev/null || true
+}
+
+apply_fc_tuning() {
+	local mask cur_mask
+	mask=$(resolve_wan_mask)
+	if [ -w /proc/fc/ctrl/wan_port_mask ]; then
+		cur_mask=$(sed -n 's/.*\(0x[0-9a-fA-F]*\).*/\1/p' /proc/fc/ctrl/wan_port_mask 2>/dev/null || true)
+		echo "$mask" > /proc/fc/ctrl/wan_port_mask 2>/dev/null || true
+		if [ -n "$cur_mask" ] && [ $((cur_mask)) -ne $((mask)) ] && [ -w /proc/fc/ctrl/flow_flush ]; then
+			echo 1 > /proc/fc/ctrl/flow_flush 2>/dev/null || true
+		fi
+	fi
+	if [ -w /proc/fc/ctrl/hwnat ]; then
+		echo "$hwnat" > /proc/fc/ctrl/hwnat 2>/dev/null || true
+	fi
+}
+
+apply_rps() {
+	[ "$rps" = "1" ] || return 0
+	for nif in lan1 lan2 lan3 lan4; do
+		for q in "/sys/class/net/${nif}"/queues/rx-*; do
+			[ -d "$q" ] || continue
+			[ -w "$q/rps_cpus" ] && echo b > "$q/rps_cpus" 2>/dev/null || true
+			[ -w "$q/rps_flow_cnt" ] && echo 4096 > "$q/rps_flow_cnt" 2>/dev/null || true
+		done
+	done
+	[ -w /proc/sys/net/core/rps_sock_flow_entries ] && \
+		echo 16384 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+
+	# Spread Wi-Fi PCIe, Ethernet, and FC->Wi-Fi TX ring IRQs across all 4 cores:
+	#   CPU 0 (1): l2tp_cpu#0x12 (FC->Wi-Fi TX ring)
+	#   CPU 1 (2): eth0, nas0 (Ethernet CPU ports)
+	#   CPU 2 (4): 1st cortina-pcie (wlan0 5 GHz)
+	#   CPU 3 (8): 2nd cortina-pcie (wlan1 2.4 GHz)
+	if [ -r /proc/interrupts ]; then
+		local irq idx=0
+		for irq in $(awk -F: '/cortina-pcie/{gsub(/ /,"",$1); print $1}' /proc/interrupts); do
+			idx=$((idx + 1))
+			if [ "$idx" -eq 1 ]; then
+				echo 4 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+			elif [ "$idx" -eq 2 ]; then
+				echo 8 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+			fi
+		done
+		for irq in $(awk -F: '/[[:space:]](eth0|nas0)$/{gsub(/ /,"",$1); print $1}' /proc/interrupts); do
+			echo 2 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+		done
+		for irq in $(awk -F: '/l2tp_cpu#0x12$/{gsub(/ /,"",$1); print $1}' /proc/interrupts); do
+			echo 1 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+		done
+	fi
+}
+
+apply_wifi_mib() {
+	local w="$1"
+	local ofdma_enable=1 txbf=1 txbf_auto_snd=1 txbf_mu=0 twt_enable=0 ldpc=1 stbc=3
+	local ampdu=1 amsdu=0 powerpercent=100 tx_mode=2 antdiv=0 kv
+	[ -d "/sys/class/net/$w" ] || return 0
+	if [ -r "${FX3060_LIB_FUNCTIONS:-/lib/functions.sh}" ]; then
+		config_get ofdma_enable "$w" ofdma_enable 1
+		config_get txbf "$w" txbf 1
+		config_get txbf_auto_snd "$w" txbf_auto_snd 1
+		config_get txbf_mu "$w" txbf_mu 0
+		config_get twt_enable "$w" twt_enable 0
+		config_get ldpc "$w" ldpc 1
+		config_get stbc "$w" stbc 3
+		config_get ampdu "$w" ampdu 1
+		config_get amsdu "$w" amsdu 0
+		config_get powerpercent "$w" powerpercent 100
+		config_get tx_mode "$w" tx_mode 2
+		config_get antdiv "$w" antdiv 0
+	fi
+	for kv in \
+		"antdiv=${antdiv}" "ofdma_enable=${ofdma_enable}" \
+		"txbf=${txbf}" "txbf_auto_snd=${txbf_auto_snd}" "txbf_mu=${txbf_mu}" \
+		"twt_enable=${twt_enable}" "ldpc=${ldpc}" "stbc=${stbc}" \
+		"ampdu=${ampdu}" "amsdu=${amsdu}" \
+		"powerpercent=${powerpercent}" "tx_mode=${tx_mode}"
+	do
+		"$IWPRIV_CMD" "$w" set_mib "$kv" >/dev/null 2>&1 || true
+	done
+}
+
+apply_wifi_rfcal() {
+	local w="$1" kv
+	[ -d "/sys/class/net/$w" ] || return 0
+	if [ -x "$FACTORY_UC" ]; then
+		"$FACTORY_UC" rfcal "$w" | while IFS= read -r kv; do
+			[ -n "$kv" ] || continue
+			"$IWPRIV_CMD" "$w" flash_set "$kv" >/dev/null 2>&1 || true
+		done
+	else
+		"$IWPRIV_CMD" "$w" flash_set para_path=/etc/conf/ >/dev/null 2>&1 || true
+	fi
+	apply_wifi_mib "$w"
+}
+
+bootstrap_wireless_uci() {
+	local r band configured=0
+	# Use a persistent one-shot marker rather than `[ -s /etc/config/wireless ]`,
+	# because /etc/hotplug.d/ieee80211/10-wifi-detect races with modprobe rtk_wifi6
+	# and creates /etc/config/wireless BEFORE hw-init reaches this step.
+	[ -f "$WIRELESS_DONE" ] && return 0
+	command -v "$WIFI_CMD" >/dev/null 2>&1 || return 0
+
+	"$WIFI_CMD" config 2>/dev/null || true
+	[ -s "$WIRELESS_CFG" ] || return 0
+
+	# Band-aware assignment of factory MACs, country, and native ifnames
+	# (rtk_wifi6 eFuse MAC is 00:00:00:00:00:00; keeping wlan0/wlan1 lets
+	# hostap/common.uc reuse the fullmac netdevs in-place without renaming).
+	for r in radio0 radio1; do
+		band=$("$UCI_CMD" -q get "wireless.${r}.band" 2>/dev/null || true)
+		case "$band" in
+			5g)
+				"$UCI_CMD" -q batch <<EOF
+set wireless.${r}.country='${FACTORY_COUNTRY:-00}'
+set wireless.${r}.channel='36'
+set wireless.${r}.htmode='HE80'
+set wireless.${r}.macaddr_base='${FACTORY_MAC_WLAN0}'
+set wireless.default_${r}.ifname='wlan0'
+set wireless.default_${r}.macaddr='${FACTORY_MAC_WLAN0}'
+set wireless.default_${r}.bss_load_update_period='0'
+set wireless.default_${r}.beacon_prot='0'
+EOF
+				configured=$((configured + 1))
+				;;
+			2g)
+				"$UCI_CMD" -q batch <<EOF
+set wireless.${r}.country='${FACTORY_COUNTRY:-00}'
+set wireless.${r}.channel='6'
+set wireless.${r}.htmode='HE20'
+set wireless.${r}.macaddr_base='${FACTORY_MAC_WLAN1}'
+set wireless.default_${r}.ifname='wlan1'
+set wireless.default_${r}.macaddr='${FACTORY_MAC_WLAN1}'
+set wireless.default_${r}.bss_load_update_period='0'
+set wireless.default_${r}.beacon_prot='0'
+EOF
+				configured=$((configured + 1))
+				;;
+		esac
+	done
+	if [ "$configured" -gt 0 ]; then
+		"$UCI_CMD" -q commit wireless || true
+		mkdir -p "$(dirname "$WIRELESS_DONE")" 2>/dev/null || true
+		touch "$WIRELESS_DONE" 2>/dev/null || true
+	fi
+}
+
+hw_start() {
+	[ -f "$DONE_FLAG" ] && { apply_fc_tuning; return 0; }
+	out=$(rc_out)
+	{
+		echo "=== openwrt-b1: Path B native hardware bring-up ==="
+
+		# 1) Mount ubi0:ubi_Config at /config for libscfg (/config/scfg.txt) and config_hs.xml
+		mkdir -p /config
+		if ! grep -q " /config " /proc/mounts 2>/dev/null; then
+			mount -t ubifs ubi0:ubi_Config /config 2>/dev/null || true
+		fi
+		if [ ! -f /config/scfg.txt ] && [ -f /etc/fx3060/scfg.txt ]; then
+			cp /etc/fx3060/scfg.txt /config/scfg.txt
+		fi
+		if [ ! -f /config/default_scfg.txt ] && [ -f /etc/fx3060/default_scfg.txt ]; then
+			cp /etc/fx3060/default_scfg.txt /config/default_scfg.txt
+		fi
+
+		# 2) Read per-unit factory MACs, country code, and eFEM types from config_hs.xml
+		FACTORY_MAC_LAN="02:30:60:b1:00:00"
+		FACTORY_MAC_WAN="02:30:60:b1:00:0f"
+		FACTORY_MAC_WLAN0="02:30:60:b1:00:01"
+		FACTORY_MAC_WLAN1="02:30:60:b1:00:07"
+		FACTORY_COUNTRY="00"
+		FACTORY_FEM0="238"
+		FACTORY_FEM1="238"
+		if [ -x "$FACTORY_UC" ]; then
+			eval "$("$FACTORY_UC" macs 2>/dev/null)" || true
+		fi
+
+		# 3) Load Taurus switch, FleetConntrack, and 2.5GbE RTL8221B PHY drivers.
+		#    Use direct insmod (OpenWrt kmodloader modprobe chokes on stock modules.builtin).
+		#    Disable default IPv6 during ca-ne/ca-rtk probe to prevent MLD TX panic.
+		MODDIR="/lib/modules/$(uname -r)"
+		echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || true
+		insmod "$MODDIR/ca-plat-kernel.ko" 2>/dev/null || true
+		insmod "$MODDIR/libscfg.ko" 2>/dev/null || true
+		insmod "$MODDIR/ca-ne.ko" 2>/dev/null || true
+		insmod "$MODDIR/ca-rtk.ko" 2>/dev/null || true
+		insmod "$MODDIR/fc_8277c.ko" 2>/dev/null || true
+		insmod "$MODDIR/fc_mgr.ko" 2>/dev/null || true
+		insmod "$MODDIR/rtl8221b.ko" 2>/dev/null || true
+		insmod "$MODDIR/extGphy.ko" 2>/dev/null || true
+		echo 0 > /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || true
+
+		# 4) Load AX3000 Wi-Fi 6 drivers (RTL8852CE 5 GHz + RTL8192XBE 2.4 GHz)
+		insmod "$MODDIR/cfg80211.ko" 2>/dev/null || true
+		insmod "$MODDIR/rtk_wifi6.ko" \
+			rtw_drv_log_level=0 rtw_vht_enable=2 rtw_he_enable=2 \
+			rtw_phy_file_path=/etc/conf/ \
+			"wlan0_efem_type=${FACTORY_FEM0}" "wlan1_efem_type=${FACTORY_FEM1}" 2>/dev/null || true
+
+		# 5) Replay per-unit factory RF calibration & driver MIB defaults
+		apply_wifi_rfcal wlan0
+		apply_wifi_rfcal wlan1
+
+		# 6) Power up external 2.5GbE RTL8221B PHY (Port 4, addr 7)
+		if [ -w /proc/rtl8221b/phy ]; then
+			echo power_up > /proc/rtl8221b/phy 2>/dev/null || true
+		fi
+
+		# 7) Power up internal 1GbE switch ports 1..3 (probe BMCR=0x1940 -> 0x1140)
+		for p in 1 2 3; do
+			"$DIAG_CMD" rt_port set phy-reg port "$p" page 0 register 0 data 0x1140 >/dev/null 2>&1 || true
+		done
+
+		# 8) Remap switch ports 4,1,2,3 -> eth0.2..eth0.5, then rename to lan1..lan4
+		#    so OpenWrt netifd does not misparse eth0.2..eth0.5 as 802.1Q VLANs on eth0.
+		#    lan1 = 2.5GbE (default WAN); lan2..lan4 = 3x 1GbE (default LAN br-lan).
+		if [ -w /proc/eth_nic/dev_port_mapping ]; then
+			echo "4 eth0.2" > /proc/eth_nic/dev_port_mapping 2>/dev/null || true
+			echo "1 eth0.3" > /proc/eth_nic/dev_port_mapping 2>/dev/null || true
+			echo "2 eth0.4" > /proc/eth_nic/dev_port_mapping 2>/dev/null || true
+			echo "3 eth0.5" > /proc/eth_nic/dev_port_mapping 2>/dev/null || true
+		fi
+		[ -d /sys/class/net/eth0.2 ] && ip link set dev eth0.2 name lan1 2>/dev/null || true
+		[ -d /sys/class/net/eth0.3 ] && ip link set dev eth0.3 name lan2 2>/dev/null || true
+		[ -d /sys/class/net/eth0.4 ] && ip link set dev eth0.4 name lan3 2>/dev/null || true
+		[ -d /sys/class/net/eth0.5 ] && ip link set dev eth0.5 name lan4 2>/dev/null || true
+
+		# 9) Assign real factory MAC addresses (ca-ne defaults to 00:00:01:00:02:00,
+		#    rtk_wifi6 defaults to 00:00:00:00:00:00 which Linux bridge rejects).
+		ip link set dev eth0 address "$FACTORY_MAC_LAN" 2>/dev/null || true
+		for nif in lan2 lan3 lan4; do
+			ip link set dev "$nif" address "$FACTORY_MAC_LAN" 2>/dev/null || true
+		done
+		ip link set dev lan1 address "$FACTORY_MAC_WAN" 2>/dev/null || true
+		ip link set dev wlan0 address "$FACTORY_MAC_WLAN0" 2>/dev/null || true
+		ip link set dev wlan1 address "$FACTORY_MAC_WLAN1" 2>/dev/null || true
+
+		# Bring up BOTH Taurus L3QM CPU ports:
+		#   eth0 = CPU 0 (L3FE-LAN RX ring; required by ca-ne to open lan1..lan4)
+		#   nas0 = CPU 1 (L3FE-WAN RX ring; required to drain WAN port RX when wan_port_mask!=0)
+		ip link set dev eth0 up 2>/dev/null || true
+		ip link set dev nas0 up 2>/dev/null || true
+
+		# 10) LED netdev triggers, FleetConntrack tuning, SoC power savings, and 4-core RPS
+		idx=0
+		for nif in lan1 lan2 lan3 lan4; do
+			led="/sys/class/leds/LED_EPHY${idx}/device_name"
+			[ -w "$led" ] && echo "$nif" > "$led" 2>/dev/null || true
+			idx=$((idx + 1))
+		done
+
+		apply_fc_tuning
+
+		if [ "$power_save" = "1" ]; then
+			[ -w /proc/realtek/8277x_POWER_DOWN_UNUSED_UNIT ] && \
+				echo 1 > /proc/realtek/8277x_POWER_DOWN_UNUSED_UNIT 2>/dev/null || true
+			if [ -w /proc/realtek/g3_phy_ctrl_bit_clr ]; then
+				echo cfg_xfi0_10g > /proc/realtek/g3_phy_ctrl_bit_clr 2>/dev/null || true
+				echo cfg_xfi1_10g > /proc/realtek/g3_phy_ctrl_bit_clr 2>/dev/null || true
+			fi
+		fi
+
+		apply_rps
+		apply_cpu_freq
+
+		# 11) First-boot UCI wireless generation with factory MACs & country
+		bootstrap_wireless_uci
+
+		echo "=== openwrt-b1: Path B hardware bring-up complete ==="
+	} </dev/null >>"$out" 2>&1
+
+	touch "$DONE_FLAG"
+}
+
+case "${1:-start}" in
+	start) hw_start ;;
+	reload) apply_fc_tuning; apply_br_lan; apply_rps; apply_cpu_freq; apply_wifi_mib wlan0; apply_wifi_mib wlan1 ;;
+	bootstrap-wifi) bootstrap_wireless_uci ;;
+	*) echo "usage: $0 start|reload|bootstrap-wifi" >&2; exit 1 ;;
+esac
+exit 0

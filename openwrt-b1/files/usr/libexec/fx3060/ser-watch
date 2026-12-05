@@ -1,0 +1,77 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Event-driven Realtek rtk_wifi6 SER L2 recovery watcher.
+# When RTL8852CE/RTL8192XBE performs an automatic SER L2 hardware reset
+# (MSG_EVT_SER_L2_RESET_DONE), hardware key/CAM tables are cleared underneath
+# hostapd. Re-apply driver MIBs and cleanly bounce only the affected radio
+# so hostapd re-syncs without disturbing the other band.
+
+COOLDOWN="${FX3060_SER_COOLDOWN:-60}"
+STATS_FILE="${FX3060_SER_STATS:-/tmp/fx3060_ser_stats}"
+LAN1_SPEED_FILE="${FX3060_LAN1_SPEED:-/var/run/lan1_speed}"
+LAST_TS=0
+COUNT=0
+
+update_lan1_speed() {
+	local speed=""
+	case "$1" in
+		*2.5Gbps*|*2500*) speed="2500" ;;
+		*1Gbps*|*1000*)   speed="1000" ;;
+		*100Mbps*)        speed="100" ;;
+		*10Mbps*)         speed="10" ;;
+	esac
+	if [ -n "$speed" ]; then
+		mkdir -p "$(dirname "$LAN1_SPEED_FILE")" 2>/dev/null || true
+		printf '%s\n' "$speed" > "$LAN1_SPEED_FILE"
+	fi
+}
+
+# Seed /var/run/lan1_speed from boot/recent dmesg without polling /proc/rtl8221b/link_status
+seed_line=$(dmesg 2>/dev/null | grep 'Ethernet Port 4 Link UP' | tail -n 1)
+[ -n "$seed_line" ] && update_lan1_speed "$seed_line"
+
+detect_radio() {
+	local tail_log
+	tail_log=$(dmesg 2>/dev/null | grep -B 35 'MSG_EVT_SER_L2_RESET_DONE' | tail -n 36)
+	case "$tail_log" in
+		*8852c*|*8852C*) echo "radio0" ;;
+		*8192xb*|*8192XB*) echo "radio1" ;;
+		*) echo "all" ;;
+	esac
+}
+
+recover_radio() {
+	local now radio
+	now=$(date +%s)
+	if [ $((now - LAST_TS)) -lt "$COOLDOWN" ]; then
+		logger -t fx3060-ser "SER L2 reset seen within ${COOLDOWN}s cooldown; skipping duplicate reload"
+		return 0
+	fi
+	LAST_TS="$now"
+	COUNT=$((COUNT + 1))
+	radio=$(detect_radio)
+	printf '%s %s %s\n' "$COUNT" "$now" "$radio" > "$STATS_FILE"
+	logger -t fx3060-ser "Detected rtk_wifi6 SER L2 reset on ${radio} (#${COUNT}); re-syncing MIBs and hostapd"
+	/usr/libexec/fx3060/hw-init reload >/dev/null 2>&1 || true
+	if [ "$radio" = "all" ]; then
+		wifi reload >/dev/null 2>&1 || true
+	else
+		wifi down "$radio" >/dev/null 2>&1 || true
+		sleep 1
+		wifi up "$radio" >/dev/null 2>&1 || true
+	fi
+}
+
+while :; do
+	logread -f 2>/dev/null | while IFS= read -r line; do
+		case "$line" in
+			*MSG_EVT_SER_L2_RESET_DONE*)
+				recover_radio
+				;;
+			*"Ethernet Port 4 Link UP"*)
+				update_lan1_speed "$line"
+				;;
+		esac
+	done
+	sleep 2
+done

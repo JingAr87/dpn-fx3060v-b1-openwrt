@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Realtek Taurus ca-ne requires CPU port eth0 UP before lan1..lan4 can open,
+# and stock 5.10.70 lacks CONFIG_BRIDGE_VLAN_FILTERING (causing OpenWrt 25.12
+# netifd RTM_NEWLINK bridge creation to fail with DEVICE_CLAIM_FAILED).
+# Once cpu_eth0 fires ifup, create br-lan via brctl, attach configured LAN
+# ports, and bring br-lan UP so netifd automatically claims it as lan.
+
+if [ "$ACTION" = "ifup" ] && [ "$INTERFACE" = "cpu_eth0" ]; then
+	(
+		LOCKDIR="/tmp/.fx3060-cpu.lock"
+		mkdir "$LOCKDIR" 2>/dev/null || exit 0
+		trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT
+
+		# Wait briefly for eth0 to finish coming UP rather than a blind sleep
+		i=0
+		while [ "$i" -lt 5 ]; do
+			state=$(cat /sys/class/net/eth0/operstate 2>/dev/null)
+			[ "$state" = "up" ] || [ "$state" = "unknown" ] && break
+			sleep 1
+			i=$((i + 1))
+		done
+
+		/usr/libexec/fx3060/hw-init reload >/dev/null 2>&1 || true
+	) &
+elif [ "$INTERFACE" = "wan" ] && { [ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ]; }; then
+	# Auto-sync FleetConntrack wan_port_mask and br-lan ports when WAN is reassigned in LuCI
+	/usr/libexec/fx3060/hw-init reload >/dev/null 2>&1 || true
+fi

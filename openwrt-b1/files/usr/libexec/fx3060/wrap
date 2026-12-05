@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Symlink target for standalone glibc helpers (/usr/bin/{nv,diag,iwpriv},
+# /usr/sbin/{ubiupdatevol,ubimkvol}). Dispatches by basename.
+
+FX_LIBEXEC="${FX_LIBEXEC:-/usr/libexec/fx3060}"
+cmd="${0##*/}"
+bin="$FX_LIBEXEC/bin/$cmd"
+
+if [ ! -x "$bin" ]; then
+	echo "fx3060-wrap: helper '$cmd' not found in $FX_LIBEXEC/bin" >&2
+	exit 127
+fi
+
+# nv acquires /var/run/rtknv.lock before touching mtd1/mtd2
+[ "$cmd" = "nv" ] && mkdir -p /var/run 2>/dev/null || true
+
+exec "$FX_LIBEXEC/glibc" "$bin" "$@"

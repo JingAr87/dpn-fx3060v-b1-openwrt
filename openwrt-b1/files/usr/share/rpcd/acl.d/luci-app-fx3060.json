@@ -1,0 +1,17 @@
+{
+	"luci-app-fx3060": {
+		"description": "Grant access to DPN-FX3060V B1 hardware telemetry and settings",
+		"read": {
+			"uci": [ "fx3060" ],
+			"ubus": {
+				"luci.fx3060": [ "status", "history" ]
+			}
+		},
+		"write": {
+			"uci": [ "fx3060" ],
+			"ubus": {
+				"luci.fx3060": [ "flush_flows", "apply", "set_cpu_freq", "boot_stock" ]
+			}
+		}
+	}
+}

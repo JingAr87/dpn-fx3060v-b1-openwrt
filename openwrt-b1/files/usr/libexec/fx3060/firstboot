@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Safe firstboot wrapper: resets OpenWrt UBIFS overlay cleanly without touching
+# Stock Bank 0 or ubi_Config factory calibration.
+
+FACTORYRESET_CMD="${FX3060_FACTORYRESET_CMD:-/sbin/factoryreset}"
+exec "$FACTORYRESET_CMD" "$@"

@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Clean inittab for D-Link DPN-FX3060V (B1): UART console is ttyS0 only.
+
+::sysinit:/etc/init.d/rcS S boot
+::shutdown:/etc/init.d/rcS K shutdown
+ttyS0::askfirst:/usr/libexec/login.sh
