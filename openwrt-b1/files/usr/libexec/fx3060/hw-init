@@ -180,6 +180,31 @@ apply_rps() {
 	fi
 }
 
+resolve_dfs_domain() {
+	local cc reg
+	cc=$("$UCI_CMD" -q get wireless.radio0.country 2>/dev/null || true)
+	[ -n "$cc" ] && [ "$cc" != "00" ] || cc="${FACTORY_COUNTRY:-}"
+	if [ -n "$cc" ] && [ "$cc" != "00" ] && command -v iw >/dev/null 2>&1; then
+		iw reg set "$cc" >/dev/null 2>&1 || true
+		reg=$(iw reg get 2>/dev/null | sed -n '/^global$/,/^$/p')
+		case "$reg" in
+			*DFS-FCC*)  echo 1; return 0 ;;
+			*DFS-JP*)   echo 2; return 0 ;;
+			*DFS-ETSI*) echo 3; return 0 ;;
+		esac
+	fi
+	echo 3
+}
+
+apply_wifi_dfs_region() {
+	local dom
+	dom=$(resolve_dfs_domain)
+	[ -w /sys/module/rtk_wifi6/parameters/rtw_dfs_region_domain ] && \
+		echo "$dom" > /sys/module/rtk_wifi6/parameters/rtw_dfs_region_domain 2>/dev/null || true
+	[ -w /proc/net/rtk_wifi6/wlan0/dfs_regions ] && \
+		echo "$dom" > /proc/net/rtk_wifi6/wlan0/dfs_regions 2>/dev/null || true
+}
+
 apply_wifi_mib() {
 	local w="$1"
 	local ofdma_enable=1 txbf=1 txbf_auto_snd=1 txbf_mu=0 twt_enable=0 ldpc=1 stbc=3
@@ -208,6 +233,7 @@ apply_wifi_mib() {
 	do
 		"$IWPRIV_CMD" "$w" set_mib "$kv" >/dev/null 2>&1 || true
 	done
+	[ "$w" = "wlan0" ] && apply_wifi_dfs_region
 }
 
 apply_wifi_rfcal() {
@@ -323,8 +349,10 @@ hw_start() {
 
 		# 4) Load AX3000 Wi-Fi 6 drivers (RTL8852CE 5 GHz + RTL8192XBE 2.4 GHz)
 		insmod "$MODDIR/cfg80211.ko" 2>/dev/null || true
+		dfs_domain=$(resolve_dfs_domain)
 		insmod "$MODDIR/rtk_wifi6.ko" \
 			rtw_drv_log_level=0 rtw_vht_enable=2 rtw_he_enable=2 \
+			"rtw_dfs_region_domain=${dfs_domain}" \
 			rtw_phy_file_path=/etc/conf/ \
 			"wlan0_efem_type=${FACTORY_FEM0}" "wlan1_efem_type=${FACTORY_FEM1}" 2>/dev/null || true
 
