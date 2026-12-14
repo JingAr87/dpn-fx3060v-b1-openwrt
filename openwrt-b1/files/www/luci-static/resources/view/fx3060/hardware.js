@@ -426,6 +426,11 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
+		o = sHw.option(form.Flag, 'wifi_rx_smp', _('5 GHz Wi-Fi RX SMP Offload'),
+			_('Dispatch FleetConntrack 5 GHz (wlan0) RX handoff from CPU 2 to CPU 1 via IPI (/proc/fc/ctrl/smp_dispatch_wifi_rx). Requires Hardware NAT Offload.'));
+		o.default = '1';
+		o.rmempty = false;
+
 		o = sHw.option(form.Flag, 'power_save', _('SoC Unused-Block Power Save'),
 			_('Power down unused SoC blocks (PE1 offload CPU, PCIe2, 10G XFI SerDes) at boot. Takes effect on reboot.'));
 		o.default = '1';

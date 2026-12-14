@@ -13,6 +13,8 @@ config hw 'hw'
 	option lan_ports 'auto'
 	# Apply 4-core RPS steering (rps_cpus=b, rps_flow_cnt=4096) on lan1..lan4
 	option rps '1'
+	# Offload 5 GHz (wlan0) FleetConntrack Wi-Fi RX handoff to CPU 1 via IPI
+	option wifi_rx_smp '1'
 	# Power down unused SoC blocks (PE1 offload CPU, PCIe2, 10G XFI SerDes)
 	option power_save '1'
 	# Boot CPU frequency in kHz (stock safe range 400000..1200000; >1200000 is runtime-only)
