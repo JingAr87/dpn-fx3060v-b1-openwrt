@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Opt-in GPON service for D-Link DPN-FX3060V (B1).
+# Does nothing (0% CPU / 0 MB RAM) when fx3060.gpon.enabled=0 (default).
+
+START=19
+STOP=10
+
+start() {
+	local en
+	en=$(uci -q get fx3060.gpon.enabled 2>/dev/null || echo 0)
+	[ "$en" = "1" ] || return 0
+	/usr/libexec/fx3060/gpon-ctl start
+}
+
+stop() {
+	/usr/libexec/fx3060/gpon-ctl stop
+}
+
+restart() {
+	/usr/libexec/fx3060/gpon-ctl sync
+}

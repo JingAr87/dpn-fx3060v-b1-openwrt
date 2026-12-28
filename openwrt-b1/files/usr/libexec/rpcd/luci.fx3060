@@ -178,9 +178,30 @@ function handle_flush_flows() {
 	return { ok };
 }
 
+function run_cmd(cmd) {
+	const p = fs.popen(cmd, 'r');
+	if (!p)
+		return null;
+	const out = p.read('all') || '';
+	p.close();
+	return out;
+}
+
+function uci_get(key, def) {
+	const raw = run_cmd(`uci -q get ${key} 2>/dev/null`);
+	const val = raw ? trim(raw) : '';
+	return val ? val : def;
+}
+
 function handle_apply() {
 	const rc = system([ '/usr/libexec/fx3060/hw-init', 'reload' ]);
-	return { ok: (rc == 0), rc };
+	let gpon_rc = 0;
+	if (fs.stat('/usr/libexec/fx3060/gpon-ctl') != null) {
+		const en = uci_get('fx3060.gpon.enabled', '0');
+		if (en == '1' || fs.stat('/tmp/.fx3060_gpon_active') != null)
+			gpon_rc = system([ '/usr/libexec/fx3060/gpon-ctl', 'sync' ]);
+	}
+	return { ok: (rc == 0 && gpon_rc == 0), rc, gpon_rc };
 }
 
 function handle_set_cpu_freq() {
@@ -235,6 +256,8 @@ function read_pon_dom() {
 		present: false,
 		i2c_bus: '/dev/i2c-0',
 		i2c_addr: '0x51',
+		bosa_model: 'Semtech GN25L95',
+		bosa_calibrated: (fs.stat('/tmp/.fx3060_bosa_cal') != null),
 		tool_available: (fs.stat('/usr/sbin/i2ctransfer') != null || fs.stat('/usr/bin/i2ctransfer') != null),
 		temp_c: null,
 		vcc_v: null,
@@ -363,9 +386,179 @@ function read_fxs_status() {
 	};
 }
 
+function pidfile_alive(pf) {
+	const pid = read_trim(pf);
+	if (!pid || !match(pid, /^[0-9]+$/))
+		return false;
+	return (fs.stat(`/proc/${pid}`) != null);
+}
+
+function read_gpon_telemetry() {
+	const active = (fs.stat('/tmp/.fx3060_gpon_active') != null);
+	const enabled = (uci_get('fx3060.gpon.enabled', '0') == '1');
+	const cfg_sn = uci_get('fx3060.gpon.gpon_sn', 'auto');
+	const omci_mode = uci_get('fx3060.gpon.omci_mode', 'router');
+	const led_control = (uci_get('fx3060.gpon.led_control', '1') == '1');
+
+	let factory_sn = null;
+	if (fs.stat('/usr/libexec/fx3060/factory-config.uc') != null) {
+		const fraw = run_cmd('/usr/libexec/fx3060/factory-config.uc gpon 2>/dev/null') || '';
+		const fm = match(fraw, /FACTORY_GPON_SN='([^']*)'/);
+		if (fm && fm[1])
+			factory_sn = fm[1];
+	}
+
+	const omci_running = pidfile_alive('/var/run/fx3060-omci.pid');
+	const pondetect_running = pidfile_alive('/var/run/fx3060-pondetect.pid');
+
+	const nas_dev = (fs.stat('/sys/class/net/nas0_0') != null) ? 'nas0_0' : 'nas0';
+	const nas_carrier = read_trim(`/sys/class/net/${nas_dev}/carrier`);
+	const nas_oper = read_trim(`/sys/class/net/${nas_dev}/operstate`);
+	const nas_rx_p = read_trim(`/sys/class/net/${nas_dev}/statistics/rx_packets`);
+	const nas_tx_p = read_trim(`/sys/class/net/${nas_dev}/statistics/tx_packets`);
+	const nas_rx_b = read_trim(`/sys/class/net/${nas_dev}/statistics/rx_bytes`);
+	const nas_tx_b = read_trim(`/sys/class/net/${nas_dev}/statistics/tx_bytes`);
+
+	const out = {
+		enabled,
+		active,
+		omci_running,
+		pondetect_running,
+		factory_sn,
+		configured_sn: cfg_sn,
+		omci_mode,
+		led_control,
+		onu_state: null,
+		onu_state_label: null,
+		onu_id: null,
+		active_sn: null,
+		eqd: null,
+		mode_speed: null,
+		omcc_port: null,
+		tconts: [],
+		us_flows: [],
+		ds_flows: [],
+		olt_vendor: null,
+		olt_eqid: null,
+		pm: null,
+		nas0: {
+			carrier: (nas_carrier == '1'),
+			operstate: nas_oper || 'down',
+			rx_packets: nas_rx_p ? int(nas_rx_p) : 0,
+			tx_packets: nas_tx_p ? int(nas_tx_p) : 0,
+			rx_bytes: nas_rx_b ? int(nas_rx_b) : 0,
+			tx_bytes: nas_tx_b ? int(nas_tx_b) : 0,
+		},
+	};
+
+	if (!active)
+		return out;
+
+	const state_map = {
+		O1: 'O1 (Initial)',
+		O2: 'O2 (Standby)',
+		O3: 'O3 (Serial Number)',
+		O4: 'O4 (Ranging)',
+		O5: 'O5 (Operation)',
+		O6: 'O6 (POPUP)',
+		O7: 'O7 (Emergency Stop)',
+	};
+
+	const st_raw = run_cmd('/usr/bin/diag rt_gpon get onu-state 2>/dev/null') || '';
+	const sm = match(st_raw, /(O[1-7])(\.[0-9]+)?/);
+	if (sm) {
+		out.onu_state = sm[1];
+		out.onu_state_label = state_map[sm[1]] || sm[1];
+		const full_m = match(st_raw, /ONU state:\s*([^\r\n]+)/i);
+		if (full_m)
+			out.onu_state_label = trim(full_m[1]);
+	}
+
+	const ms_raw = run_cmd('/usr/bin/diag rt_ponmisc get mode 2>/dev/null') || '';
+	const mm = match(ms_raw, /PON MODE\s*:\s*([^\r\n]+)/i);
+	if (mm)
+		out.mode_speed = trim(mm[1]);
+
+	const omcc_raw = run_cmd('/usr/bin/diag rt_gpon show omcc 2>/dev/null') || '';
+	for (let line in split(omcc_raw, '\n')) {
+		const om = match(line, /^\s*([0-9]+)\s*\|\s*([0-9]+)/);
+		if (om) {
+			out.omcc_port = int(om[2]);
+			break;
+		}
+	}
+
+	const tc_raw = run_cmd('/usr/bin/diag rt_gpon show tcont 2>/dev/null') || '';
+	for (let line in split(tc_raw, '\n')) {
+		const tm = match(line, /^\s*([0-9]+)\s*\|\s*([0-9]+)/);
+		if (tm)
+			push(out.tconts, int(tm[2]));
+	}
+
+	const us_raw = run_cmd('/usr/bin/diag rt_gpon show us-flow 2>/dev/null') || '';
+	for (let line in split(us_raw, '\n')) {
+		const um = match(line, /^\s*([0-9]+)\s*\|\s*([0-9]+)/);
+		if (um)
+			push(out.us_flows, int(um[2]));
+	}
+
+	const ds_raw = run_cmd('/usr/bin/diag rt_gpon show ds-flow 2>/dev/null') || '';
+	for (let line in split(ds_raw, '\n')) {
+		const dm = match(line, /^\s*([0-9]+)\s*\|\s*([0-9]+)/);
+		if (dm)
+			push(out.ds_flows, int(dm[2]));
+	}
+
+	const pm_raw = run_cmd('/usr/bin/diag rt_gpon show counter flow 0 2>/dev/null') || '';
+	if (length(trim(pm_raw)) > 0) {
+		const pm = { bip_errors: null, fec_corrected: null, fec_uncorrected: null, rx_gem: null, tx_gem: null };
+		for (let line in split(pm_raw, '\n')) {
+			let m;
+			if ((m = match(line, /D\/S GEM packets\s*:\s*([0-9]+)/i)))
+				pm.rx_gem = int(m[1]);
+			else if ((m = match(line, /U\/S GEM counts\s*:\s*([0-9]+)/i)))
+				pm.tx_gem = int(m[1]);
+		}
+		out.pm = pm;
+	}
+
+	if (out.omci_running && fs.stat('/usr/bin/omcicli') != null) {
+		const ontg_raw = run_cmd('/usr/bin/omcicli mib get 256 2>/dev/null') || '';
+		for (let line in split(ontg_raw, '\n')) {
+			const snm = match(line, /SerialNum\s*:\s*([A-Za-z0-9]+)/i);
+			if (snm) {
+				out.active_sn = trim(snm[1]);
+				break;
+			}
+		}
+		const olt_raw = run_cmd('/usr/bin/omcicli mib get 131 2>/dev/null') || '';
+		for (let line in split(olt_raw, '\n')) {
+			let m;
+			if ((m = match(line, /OltVendorId\s*[:=]\s*([^\r\n]+)/i))) {
+				let v = trim(m[1]);
+				const hm = match(v, /^0x([0-9a-fA-F]{8})$/);
+				if (hm) {
+					const val = hex(hm[1]);
+					const c0 = val & 0xff, c1 = (val >> 8) & 0xff, c2 = (val >> 16) & 0xff, c3 = (val >> 24) & 0xff;
+					if (c0 >= 32 && c0 < 127 && c1 >= 32 && c1 < 127 && c2 >= 32 && c2 < 127 && c3 >= 32 && c3 < 127)
+						v = sprintf('%c%c%c%c (%s)', c0, c1, c2, c3, v);
+				}
+				out.olt_vendor = v;
+			} else if ((m = match(line, /EquipId\s*[:=]\s*([^\r\n]+)/i))) {
+				out.olt_eqid = trim(m[1]);
+			}
+		}
+	}
+	if (!out.active_sn)
+		out.active_sn = (cfg_sn && cfg_sn != 'auto') ? cfg_sn : factory_sn;
+
+	return out;
+}
+
 function handle_peripherals() {
 	return {
 		pon: read_pon_dom(),
+		gpon: read_gpon_telemetry(),
 		fxs: read_fxs_status(),
 	};
 }

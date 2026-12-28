@@ -4,8 +4,9 @@
 // /config/config_hs.xml (XOR key "tmcomtec") without configd.
 //
 // Usage:
-//   factory-config.uc macs [path]           Print shell assignments for MACs, country, eFEM
+//   factory-config.uc macs [path]                 Print shell assignments for MACs, country, eFEM
 //   factory-config.uc rfcal <wlan0|wlan1> [path]  Print iwpriv flash_set key=val pairs
+//   factory-config.uc gpon [path]                 Print shell assignments for factory GPON SN/vendor/polarity
 
 import { open } from 'fs';
 
@@ -155,6 +156,32 @@ function cmd_rfcal(vals, iface) {
 	printf('para_path=/etc/conf/\n');
 }
 
+function clean_gpon_sn(s) {
+	if (!s || !match(s, /^[A-Za-z0-9]{12}$/))
+		return '';
+	return s;
+}
+
+function clean_alnum(s, def) {
+	if (!s || !match(s, /^[A-Za-z0-9_-]+$/))
+		return def;
+	return s;
+}
+
+function cmd_gpon(vals) {
+	let sn = clean_gpon_sn(vals.GPON_SN);
+	let vendor = clean_alnum(vals.PON_VENDOR_ID, 'DLNK');
+	let ben_rev = clean_uint(vals.PON_BEN_POL_REVERSE, '0');
+	let bosa_sn = clean_alnum(vals.BOSA_SERIAL_NUMBER, '');
+	let model = clean_alnum(vals.GPON_ONU_MODEL, 'DPN-FX3060V');
+
+	printf("FACTORY_GPON_SN='%s'\n", sn);
+	printf("FACTORY_PON_VENDOR='%s'\n", vendor);
+	printf("FACTORY_PON_BEN_POL_REV='%s'\n", ben_rev);
+	printf("FACTORY_BOSA_SN='%s'\n", bosa_sn);
+	printf("FACTORY_GPON_MODEL='%s'\n", model);
+}
+
 let cmd = ARGV[0];
 if (cmd == 'macs') {
 	let path = ARGV[1] || DEFAULT_XML;
@@ -163,7 +190,10 @@ if (cmd == 'macs') {
 	let iface = ARGV[1];
 	let path = ARGV[2] || DEFAULT_XML;
 	cmd_rfcal(parse_values(decode_xml(path)), iface);
+} else if (cmd == 'gpon') {
+	let path = ARGV[1] || DEFAULT_XML;
+	cmd_gpon(parse_values(decode_xml(path)));
 } else {
-	warn('usage: factory-config.uc macs [xml] | rfcal <wlan0|wlan1> [xml]\n');
+	warn('usage: factory-config.uc macs [xml] | rfcal <wlan0|wlan1> [xml] | gpon [xml]\n');
 	exit(1);
 }

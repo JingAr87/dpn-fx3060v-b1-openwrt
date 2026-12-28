@@ -58,7 +58,7 @@ resolve_wan_dev() {
 	dev=$("$UCI_CMD" -q get network.wan.device 2>/dev/null || true)
 	dev="${dev%%.*}"
 	case "$dev" in
-		lan1|lan2|lan3|lan4) echo "$dev" ;;
+		lan1|lan2|lan3|lan4|nas0|nas0_0) echo "$dev" ;;
 		*) echo "lan1" ;;
 	esac
 }
@@ -73,6 +73,7 @@ resolve_wan_mask() {
 		lan2) echo "0x02" ;;
 		lan3) echo "0x04" ;;
 		lan4) echo "0x08" ;;
+		nas0|nas0_0) echo "0x80" ;;
 		*)    echo "0x10" ;;
 	esac
 }

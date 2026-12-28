@@ -69,6 +69,21 @@ done
 # whose separate .ko paths do not exist in the slim Path B module directory.
 [ -f "$KSRC/modules.order" ] && cp -a "$KSRC/modules.order" "$KDST/modules.order"
 
+# 1b) Opt-in GPON / OMCI kernel modules (NOT loaded at boot unless fx3060.gpon.enabled=1)
+for gm in \
+	"$STOCK_TREE/lib/modules/smuxdev.ko" \
+	"$STOCK_TREE/lib/modules/omcidrv.ko" \
+	"$STOCK_TREE/lib/modules/pf_rt_fc.ko" \
+	"$KSRC/kernel/drivers/net/ethernet/realtek/rtl86900/sdk/src/module/ds_pkt_bcaster/dpbcaster.ko"
+do
+	[ -f "$gm" ] && cp -a "$gm" "$KDST/$(basename "$gm")"
+done
+if [ -d "$STOCK_TREE/lib/modules/features" ]; then
+	mkdir -p "$R/lib/modules/features"
+	cp -a "$STOCK_TREE/lib/modules/features/"*.ko "$R/lib/modules/features/" 2>/dev/null || true
+fi
+[ -f "$KDST/dpbcaster.ko" ] && ln -sf "$KVER/dpbcaster.ko" "$R/lib/modules/dpbcaster.ko"
+
 # Fix 5 GHz beacon TIM IE corruption in rtk_wifi6.ko (_update_beacon DS Param assumption)
 python3 "$TOPDIR/scripts/patch-wifi6.py" "$KDST/rtk_wifi6.ko"
 
@@ -91,24 +106,28 @@ for fw in regulatory.db regulatory.db.p7s; do
 	cp -af "$STOCK_TREE/lib/firmware/$fw" "$R/lib/firmware/$fw"
 done
 
-# 4) Fallback board scfg.txt (used only if /config/scfg.txt is absent on ubi_Config)
+# 4) Fallback board scfg.txt & OMCI configs (used if absent on ubi_Config / /var/config)
 mkdir -p "$R/etc/fx3060" "$R/config"
-for scfg in scfg.txt default_scfg.txt; do
-	[ -f "$STOCK_TREE/etc/$scfg" ] && cp -a "$STOCK_TREE/etc/$scfg" "$R/etc/fx3060/$scfg"
+for cfg in scfg.txt default_scfg.txt omci_custom_opt.conf omci_ignore_mib_tbl.conf omci_mib.cfg; do
+	[ -f "$STOCK_TREE/etc/$cfg" ] && cp -a "$STOCK_TREE/etc/$cfg" "$R/etc/fx3060/$cfg"
 done
 
-# 5) Standalone glibc helpers (nv, diag, iwpriv, ubiupdatevol, ubimkvol) + 5 minimal libs
+# 5) Standalone glibc helpers (nv, diag, iwpriv, ubiupdatevol, ubimkvol + opt-in GPON tools)
 FX_BIN="$R/usr/libexec/fx3060/bin"
 FX_LIB="$R/usr/libexec/fx3060/lib"
 mkdir -p "$FX_BIN" "$FX_LIB"
 
-for b in nv diag iwpriv ubiupdatevol ubimkvol; do
+for b in nv diag iwpriv ubiupdatevol ubimkvol omci_app omcicli pondetect rtkbosa smuxctl; do
 	[ -f "$STOCK_TREE/bin/$b" ] || die "missing required stock helper: /bin/$b"
 	cp -L "$STOCK_TREE/bin/$b" "$FX_BIN/$b"
 	chmod 0755 "$FX_BIN/$b"
 done
 
-for lib in ld-linux-aarch64.so.1 libc.so.6 libpthread.so.0 librtk.so libiw.so.29; do
+for lib in \
+	ld-linux-aarch64.so.1 libc.so.6 libpthread.so.0 libm.so.6 libdl.so.2 librt.so.1 libgcc_s.so.1 \
+	librtk.so libiw.so.29 libpr.so \
+	libomci_gos.so libomci_fal.so libomci_api.so libomci_mib.so libomci_voice.so
+do
 	src=""
 	for dir in "$STOCK_TREE/lib" "$STOCK_TREE/usr/lib"; do
 		if [ -e "$dir/$lib" ]; then
@@ -121,13 +140,27 @@ for lib in ld-linux-aarch64.so.1 libc.so.6 libpthread.so.0 librtk.so libiw.so.29
 	chmod 0755 "$FX_LIB/$lib"
 done
 
+# Build tiny AArch64 stubs for rtkbosa's unused libmib/libgsl/libssl/libvoip imports
+bash "$TOPDIR/scripts/mk-rtkbosa-stubs.sh" "$FX_LIB" "$STOCK_TREE"
+
+# OMCI MIB entity plugins (dlopen'd from /lib/omci/ by omci_app only when GPON is enabled)
+if [ -d "$STOCK_TREE/lib/omci" ]; then
+	mkdir -p "$R/lib/omci"
+	cp -a "$STOCK_TREE/lib/omci/"*.so "$R/lib/omci/" 2>/dev/null || true
+fi
+
 # Expose standalone helpers on standard PATH via /usr/libexec/fx3060/wrap
-for tool in nv diag iwpriv; do
+for tool in nv diag iwpriv omcicli rtkbosa smuxctl; do
 	ln -sf ../libexec/fx3060/wrap "$R/usr/bin/$tool"
 done
 for tool in ubiupdatevol ubimkvol; do
 	ln -sf ../libexec/fx3060/wrap "$R/usr/sbin/$tool"
 done
+# omci_app invokes /bin/insmod, /bin/rmmod, /bin/nv, /bin/ifconfig by absolute path
+ln -sf /sbin/insmod "$R/bin/insmod"
+ln -sf /sbin/rmmod "$R/bin/rmmod"
+ln -sf /usr/bin/nv "$R/bin/nv"
+ln -sf /sbin/ifconfig "$R/bin/ifconfig"
 
 # Update DISTRIB_DESCRIPTION shown in LuCI System Overview
 # shellcheck disable=SC1091
@@ -165,12 +198,15 @@ chmod 0755 \
 	"$R"/etc/init.d/fx3060-buttons \
 	"$R"/etc/init.d/fx3060-tempmon \
 	"$R"/etc/init.d/fx3060-ser \
+	"$R"/etc/init.d/fx3060-gpon \
 	"$R"/etc/uci-defaults/90-fx3060-defaults \
+	"$R"/etc/uci-defaults/95-fx3060-gpon \
 	"$R"/sbin/firstboot \
 	"$R"/sbin/fw3 \
 	"$R"/usr/libexec/fx3060/glibc \
 	"$R"/usr/libexec/fx3060/wrap \
 	"$R"/usr/libexec/fx3060/hw-init \
+	"$R"/usr/libexec/fx3060/gpon-ctl \
 	"$R"/usr/libexec/fx3060/factory-config.uc \
 	"$R"/usr/libexec/fx3060/buttons.uc \
 	"$R"/usr/libexec/fx3060/tempmon \
@@ -179,7 +215,7 @@ chmod 0755 \
 	"$R"/usr/sbin/fx3060-boot 2>/dev/null || true
 
 # Enable our init scripts in /etc/rc.d
-for svc in fx3060-hw fx3060-commit fx3060-buttons fx3060-tempmon fx3060-ser; do
+for svc in fx3060-hw fx3060-commit fx3060-buttons fx3060-tempmon fx3060-ser fx3060-gpon; do
 	start=$(sed -n 's/^START=//p' "$R/etc/init.d/$svc")
 	stop=$(sed -n 's/^STOP=//p' "$R/etc/init.d/$svc")
 	[ -n "$start" ] && ln -sf "../init.d/$svc" "$R/etc/rc.d/S${start}${svc}"

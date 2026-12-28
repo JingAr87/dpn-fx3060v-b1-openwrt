@@ -30,6 +30,7 @@ bash_files=(
 	"$TOPDIR/scripts/extract-stock.sh"
 	"$TOPDIR/scripts/build-rootfs.sh"
 	"$TOPDIR/scripts/assemble.sh"
+	"$TOPDIR/scripts/mk-rtkbosa-stubs.sh"
 	"$TOPDIR/scripts/mkfw.sh"
 	"$TOPDIR/tests/run.sh"
 )
@@ -50,7 +51,9 @@ sh_files=(
 	"$TOPDIR/files/etc/init.d/fx3060-commit"
 	"$TOPDIR/files/etc/init.d/fx3060-tempmon"
 	"$TOPDIR/files/etc/init.d/fx3060-ser"
+	"$TOPDIR/files/etc/init.d/fx3060-gpon"
 	"$TOPDIR/files/etc/uci-defaults/90-fx3060-defaults"
+	"$TOPDIR/files/etc/uci-defaults/95-fx3060-gpon"
 	"$TOPDIR/files/lib/preinit/01_fx3060_sysinfo"
 	"$TOPDIR/files/lib/preinit/03_fx3060_bootenv"
 	"$TOPDIR/files/lib/preinit/75_fx3060_rootfs_data"
@@ -58,6 +61,7 @@ sh_files=(
 	"$TOPDIR/files/usr/libexec/fx3060/glibc"
 	"$TOPDIR/files/usr/libexec/fx3060/wrap"
 	"$TOPDIR/files/usr/libexec/fx3060/hw-init"
+	"$TOPDIR/files/usr/libexec/fx3060/gpon-ctl"
 	"$TOPDIR/files/usr/libexec/fx3060/tempmon"
 	"$TOPDIR/files/usr/libexec/fx3060/ser-watch"
 	"$TOPDIR/files/usr/libexec/fx3060/firstboot"
@@ -1086,6 +1090,22 @@ if [ -d "$STAGE_DIR" ]; then
 	else
 		fail "stage missing fx3060-buttons, hwnat=1, or 4-core IRQ affinity"
 	fi
+	if [ -x "$STAGE_DIR/usr/libexec/fx3060/gpon-ctl" ] && \
+	   [ -L "$STAGE_DIR/etc/rc.d/S19fx3060-gpon" ] && \
+	   [ -x "$STAGE_DIR/etc/uci-defaults/95-fx3060-gpon" ] && \
+	   [ -f "$STAGE_DIR/lib/modules/5.10.70/smuxdev.ko" ] && \
+	   [ -f "$STAGE_DIR/lib/modules/5.10.70/omcidrv.ko" ] && \
+	   [ -f "$STAGE_DIR/lib/modules/5.10.70/pf_rt_fc.ko" ] && \
+	   [ -x "$STAGE_DIR/usr/libexec/fx3060/bin/omci_app" ] && \
+	   [ -x "$STAGE_DIR/usr/libexec/fx3060/bin/rtkbosa" ] && \
+	   [ -x "$STAGE_DIR/usr/libexec/fx3060/bin/smuxctl" ] && \
+	   [ -f "$STAGE_DIR/usr/libexec/fx3060/lib/libmib.so.0" ] && \
+	   [ -d "$STAGE_DIR/lib/omci" ] && \
+	   grep -q "option enabled '0'" "$STAGE_DIR/etc/config/fx3060" 2>/dev/null; then
+		ok "stage includes opt-in GPON stack (default disabled, smuxdev, rtkbosa stubs, OMCI modules)"
+	else
+		fail "stage missing opt-in GPON stack artifacts"
+	fi
 	bad_perms=$(find "$STAGE_DIR" -path "$STAGE_DIR/tmp" -prune -o -type d -perm /0002 -print | head -n 5 || true)
 	if [ -z "$bad_perms" ]; then
 		ok "stage OpenWrt rootfs has zero world-writable directories outside /tmp"
@@ -1129,6 +1149,124 @@ if [ -f "$STOCK_DIR/kimage" ] && command -v dumpimage >/dev/null 2>&1 && command
 	else
 		fail "patch-kimage-oc.py failed on stock kimage"
 	fi
+fi
+
+# GPON opt-in controller unit tests (disabled no-op + enabled start/stop + LED handback)
+gdir="$TMP/gpon_test"
+mkdir -p "$gdir/bin" "$gdir/run" "$gdir/varcfg" "$gdir/cfg" "$gdir/etcfx" "$gdir/leds/LED_PON" "$gdir/leds/LED_LOS"
+: > "$gdir/cfg/rtkbosa_k.bin"
+: > "$gdir/etcfx/omci_mib.cfg"
+cat > "$gdir/lib_disabled.sh" <<'EOF'
+config_load() { :; }
+config_get_bool() { eval "$1=\${4:-0}"; }
+config_get() { eval "$1=\${4:-}"; }
+EOF
+cat > "$gdir/lib_enabled.sh" <<'EOF'
+config_load() { :; }
+config_get_bool() {
+	case "$3" in
+		enabled) eval "$1=1" ;;
+		led_control) eval "$1=0" ;;
+		*) eval "$1=\${4:-0}" ;;
+	esac
+}
+config_get() {
+	case "$3" in
+		gpon_sn) eval "$1=DLNK12345678" ;;
+		omci_mode) eval "$1=router" ;;
+		veip_slot) eval "$1=14" ;;
+		*) eval "$1=\${4:-}" ;;
+	esac
+}
+EOF
+cat > "$gdir/bin/stub.sh" <<EOF
+#!/bin/sh
+echo "\$0 \$*" >> "$gdir/calls.log"
+exit 0
+EOF
+chmod +x "$gdir/bin/stub.sh"
+
+# Disabled by default: start must be a complete no-op
+FX3060_LIB_FUNCTIONS="$gdir/lib_disabled.sh" \
+FX3060_GPON_ACTIVE_FLAG="$gdir/active" \
+FX3060_BOSA_CAL_FLAG="$gdir/bosa_cal" \
+FX3060_GPON_LED_FLAG="$gdir/led_flag" \
+FX3060_GPON_LOG="$gdir/gpon.log" \
+FX3060_RUN_DIR="$gdir/run" \
+FX3060_VAR_CFG_DIR="$gdir/varcfg" \
+FX3060_STOCK_CFG_DIR="$gdir/cfg" \
+FX3060_ETC_DIR="$gdir/etcfx" \
+FX3060_DIAG_CMD="$gdir/bin/stub.sh" \
+FX3060_RTKBOSA_CMD="$gdir/bin/stub.sh" \
+FX3060_INSMOD_CMD="$gdir/bin/stub.sh" \
+FX3060_RMMOD_CMD="$gdir/bin/stub.sh" \
+FX3060_GLIBC_RUN="$gdir/bin/stub.sh" \
+FX3060_BIN_DIR="$gdir/bin" \
+FX3060_HW_INIT="$gdir/bin/stub.sh" \
+FX3060_LED_INIT="$gdir/bin/stub.sh" \
+	sh "$TOPDIR/files/usr/libexec/fx3060/gpon-ctl" start
+if [ ! -f "$gdir/active" ] && [ ! -s "$gdir/calls.log" ]; then
+	ok "gpon-ctl start is a zero-overhead no-op when fx3060.gpon.enabled=0"
+else
+	fail "gpon-ctl executed commands while disabled"
+fi
+
+# Enabled: stages OMCI config, runs rtkbosa -c, diag rt_ponmisc, insmod omcidrv/pf_rt_fc, sets active flag
+FX3060_LIB_FUNCTIONS="$gdir/lib_enabled.sh" \
+FX3060_GPON_ACTIVE_FLAG="$gdir/active" \
+FX3060_BOSA_CAL_FLAG="$gdir/bosa_cal" \
+FX3060_GPON_LED_FLAG="$gdir/led_flag" \
+FX3060_GPON_LOG="$gdir/gpon.log" \
+FX3060_RUN_DIR="$gdir/run" \
+FX3060_VAR_CFG_DIR="$gdir/varcfg" \
+FX3060_STOCK_CFG_DIR="$gdir/cfg" \
+FX3060_ETC_DIR="$gdir/etcfx" \
+FX3060_DIAG_CMD="$gdir/bin/stub.sh" \
+FX3060_RTKBOSA_CMD="$gdir/bin/stub.sh" \
+FX3060_INSMOD_CMD="$gdir/bin/stub.sh" \
+FX3060_RMMOD_CMD="$gdir/bin/stub.sh" \
+FX3060_GLIBC_RUN="$gdir/bin/stub.sh" \
+FX3060_BIN_DIR="$gdir/bin" \
+FX3060_HW_INIT="$gdir/bin/stub.sh" \
+FX3060_LED_INIT="$gdir/bin/stub.sh" \
+	sh "$TOPDIR/files/usr/libexec/fx3060/gpon-ctl" start
+if [ -f "$gdir/active" ] && [ -f "$gdir/bosa_cal" ] && [ -f "$gdir/varcfg/omci_mib.cfg" ] && \
+   grep -q -- '-c .*/rtkbosa_k.bin' "$gdir/calls.log" && \
+   grep -q -- 'rt_ponmisc set mode 0 speed 0' "$gdir/calls.log" && \
+   grep -q -- 'omcidrv.ko' "$gdir/calls.log" && \
+   grep -q -- 'pf_rt_fc.ko pon_speed=0' "$gdir/calls.log"; then
+	ok "gpon-ctl start initializes BOSA cal, PON MAC mode 0/0, and OMCI kernel modules"
+else
+	fail "gpon-ctl start missed expected bring-up steps"
+fi
+
+# Stop: removes active flag, unloads modules, and hands LEDs back via led restart if touched
+touch "$gdir/led_flag"
+FX3060_LIB_FUNCTIONS="$gdir/lib_enabled.sh" \
+FX3060_GPON_ACTIVE_FLAG="$gdir/active" \
+FX3060_BOSA_CAL_FLAG="$gdir/bosa_cal" \
+FX3060_GPON_LED_FLAG="$gdir/led_flag" \
+FX3060_GPON_LOG="$gdir/gpon.log" \
+FX3060_RUN_DIR="$gdir/run" \
+FX3060_VAR_CFG_DIR="$gdir/varcfg" \
+FX3060_STOCK_CFG_DIR="$gdir/cfg" \
+FX3060_ETC_DIR="$gdir/etcfx" \
+FX3060_DIAG_CMD="$gdir/bin/stub.sh" \
+FX3060_RTKBOSA_CMD="$gdir/bin/stub.sh" \
+FX3060_INSMOD_CMD="$gdir/bin/stub.sh" \
+FX3060_RMMOD_CMD="$gdir/bin/stub.sh" \
+FX3060_GLIBC_RUN="$gdir/bin/stub.sh" \
+FX3060_BIN_DIR="$gdir/bin" \
+FX3060_HW_INIT="$gdir/bin/stub.sh" \
+FX3060_LED_INIT="$gdir/bin/stub.sh" \
+	sh "$TOPDIR/files/usr/libexec/fx3060/gpon-ctl" stop
+if [ ! -f "$gdir/active" ] && [ ! -f "$gdir/led_flag" ] && \
+   grep -q -- 'pf_rt_fc' "$gdir/calls.log" && \
+   grep -q -- 'omcidrv' "$gdir/calls.log" && \
+   grep -q -- 'restart' "$gdir/calls.log"; then
+	ok "gpon-ctl stop unloads GPON modules and restores /etc/config/system LED control"
+else
+	fail "gpon-ctl stop did not cleanly tear down GPON or restore LEDs"
 fi
 
 echo "=== Summary: $PASS passed, $FAIL failed ==="

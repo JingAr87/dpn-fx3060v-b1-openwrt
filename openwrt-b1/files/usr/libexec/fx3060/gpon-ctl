@@ -1,0 +1,317 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Opt-in on-demand native GPON controller for D-Link DPN-FX3060V (B1).
+# When fx3060.gpon.enabled=0 (default), consumes 0% CPU and 0 MB RAM.
+#
+# Usage: gpon-ctl start|stop|restart|sync|status|led-watch
+
+ACTIVE_FLAG="${FX3060_GPON_ACTIVE_FLAG:-/tmp/.fx3060_gpon_active}"
+BOSA_CAL_FLAG="${FX3060_BOSA_CAL_FLAG:-/tmp/.fx3060_bosa_cal}"
+LED_TOUCHED_FLAG="${FX3060_GPON_LED_FLAG:-/tmp/.fx3060_gpon_led_active}"
+LOG="${FX3060_GPON_LOG:-/tmp/log/fx3060-gpon.log}"
+RUN_DIR="${FX3060_RUN_DIR:-/var/run}"
+VAR_CFG_DIR="${FX3060_VAR_CFG_DIR:-/var/config}"
+STOCK_CFG_DIR="${FX3060_STOCK_CFG_DIR:-/config}"
+ETC_FX_DIR="${FX3060_ETC_DIR:-/etc/fx3060}"
+MODDIR="${FX3060_MODDIR:-/lib/modules/$(uname -r)}"
+LED_SYSFS="${FX3060_LED_SYSFS:-/sys/class/leds}"
+
+GLIBC_RUN="${FX3060_GLIBC_RUN:-/usr/libexec/fx3060/glibc}"
+FX_BIN_DIR="${FX3060_BIN_DIR:-/usr/libexec/fx3060/bin}"
+DIAG_CMD="${FX3060_DIAG_CMD:-/usr/bin/diag}"
+RTKBOSA_CMD="${FX3060_RTKBOSA_CMD:-/usr/bin/rtkbosa}"
+SMUXCTL_CMD="${FX3060_SMUXCTL_CMD:-/usr/bin/smuxctl}"
+FACTORY_UC="${FX3060_FACTORY_UC:-/usr/libexec/fx3060/factory-config.uc}"
+HW_INIT="${FX3060_HW_INIT:-/usr/libexec/fx3060/hw-init}"
+LED_INIT="${FX3060_LED_INIT:-/etc/init.d/led}"
+INSMOD_CMD="${FX3060_INSMOD_CMD:-insmod}"
+RMMOD_CMD="${FX3060_RMMOD_CMD:-rmmod}"
+
+OMCI_PID="$RUN_DIR/fx3060-omci.pid"
+PONDETECT_PID="$RUN_DIR/fx3060-pondetect.pid"
+LED_PID="$RUN_DIR/fx3060-gpon-led.pid"
+
+enabled=0
+gpon_sn="auto"
+ploam_pwd=""
+loid=""
+loid_pwd=""
+omci_mode="router"
+veip_slot="14"
+led_control=1
+
+load_cfg() {
+	enabled=0
+	gpon_sn="auto"
+	ploam_pwd=""
+	loid=""
+	loid_pwd=""
+	omci_mode="router"
+	veip_slot="14"
+	led_control=1
+	if [ -r "${FX3060_LIB_FUNCTIONS:-/lib/functions.sh}" ]; then
+		# shellcheck disable=SC1090
+		. "${FX3060_LIB_FUNCTIONS:-/lib/functions.sh}"
+		config_load fx3060
+		config_get_bool enabled gpon enabled 0
+		config_get gpon_sn gpon gpon_sn auto
+		config_get ploam_pwd gpon ploam_pwd ""
+		config_get loid gpon loid ""
+		config_get loid_pwd gpon loid_pwd ""
+		config_get omci_mode gpon omci_mode router
+		config_get veip_slot gpon veip_slot 14
+		config_get_bool led_control gpon led_control 1
+	fi
+	case "$omci_mode" in
+		router|bridge|hybrid) ;;
+		*) omci_mode="router" ;;
+	esac
+	case "$veip_slot" in
+		''|*[!0-9]*) veip_slot="14" ;;
+	esac
+}
+
+kill_pidfile() {
+	local pf="$1" pid
+	[ -f "$pf" ] || return 0
+	pid=$(cat "$pf" 2>/dev/null || true)
+	rm -f "$pf"
+	[ -n "$pid" ] || return 0
+	if kill -0 "$pid" 2>/dev/null; then
+		kill "$pid" 2>/dev/null || true
+		sleep 1
+		kill -9 "$pid" 2>/dev/null || true
+	fi
+}
+
+set_led_state() {
+	local name="$1" mode="$2" delay="${3:-500}"
+	local dir="$LED_SYSFS/$name"
+	[ -d "$dir" ] || return 0
+	case "$mode" in
+		on)
+			echo none > "$dir/trigger" 2>/dev/null || true
+			echo 255 > "$dir/brightness" 2>/dev/null || true
+			;;
+		off)
+			echo none > "$dir/trigger" 2>/dev/null || true
+			echo 0 > "$dir/brightness" 2>/dev/null || true
+			;;
+		blink)
+			echo timer > "$dir/trigger" 2>/dev/null || true
+			echo "$delay" > "$dir/delay_on" 2>/dev/null || true
+			echo "$delay" > "$dir/delay_off" 2>/dev/null || true
+			;;
+	esac
+}
+
+apply_pon_leds_for_state() {
+	local st="$1"
+	case "$st" in
+		*O5*|*5*)
+			set_led_state LED_PON on
+			set_led_state LED_LOS off
+			;;
+		*O2*|*O3*|*O4*|*2*|*3*|*4*)
+			set_led_state LED_PON blink 250
+			set_led_state LED_LOS off
+			;;
+		*)
+			set_led_state LED_PON off
+			set_led_state LED_LOS blink 500
+			;;
+	esac
+}
+
+led_watch_loop() {
+	local last="" cur raw
+	touch "$LED_TOUCHED_FLAG"
+	while [ -f "$ACTIVE_FLAG" ]; do
+		raw=$("$DIAG_CMD" rt_gpon get onu-state 2>/dev/null || true)
+		cur=$(printf '%s\n' "$raw" | sed -n 's/.*\(O[1-7]\).*/\1/p' | head -n 1)
+		[ -n "$cur" ] || cur="O1"
+		if [ "$cur" != "$last" ]; then
+			apply_pon_leds_for_state "$cur"
+			last="$cur"
+		fi
+		sleep 3
+	done
+}
+
+resolve_factory_gpon() {
+	FACTORY_GPON_SN=""
+	FACTORY_PON_BEN_POL_REV="0"
+	if [ -x "$FACTORY_UC" ]; then
+		eval "$("$FACTORY_UC" gpon 2>/dev/null)" || true
+	fi
+}
+
+stage_omci_configs() {
+	local f
+	mkdir -p "$VAR_CFG_DIR" 2>/dev/null || true
+	for f in omci_custom_opt.conf omci_ignore_mib_tbl.conf omci_mib.cfg; do
+		if [ -f "$STOCK_CFG_DIR/$f" ]; then
+			cp -f "$STOCK_CFG_DIR/$f" "$VAR_CFG_DIR/$f" 2>/dev/null || true
+		elif [ -f "$ETC_FX_DIR/$f" ]; then
+			cp -f "$ETC_FX_DIR/$f" "$VAR_CFG_DIR/$f" 2>/dev/null || true
+		fi
+	done
+}
+
+gpon_start() {
+	load_cfg
+	[ "$enabled" = "1" ] || return 0
+	mkdir -p "$(dirname "$LOG")" "$RUN_DIR" 2>/dev/null || true
+
+	{
+		echo "=== fx3060-gpon: starting native GPON ==="
+		resolve_factory_gpon
+
+		local sn="$gpon_sn"
+		if [ -z "$sn" ] || [ "$sn" = "auto" ]; then
+			sn="${FACTORY_GPON_SN:-DLNK00000001}"
+		fi
+		echo "gpon_sn=$sn omci_mode=$omci_mode veip_slot=$veip_slot led_control=$led_control"
+
+		# 1) Stage OMCI configs in RAM (/var/config) so flash /config is never written
+		stage_omci_configs
+
+		# 2) Initialize Semtech GN25L95 BOSA LUTs from factory /config/rtkbosa_k.bin
+		local bosa_k="$STOCK_CFG_DIR/rtkbosa_k.bin"
+		[ -f "$STOCK_CFG_DIR/rtkbosa_gpon_k.bin" ] && bosa_k="$STOCK_CFG_DIR/rtkbosa_gpon_k.bin"
+		if [ -f "$bosa_k" ] && [ -x "$RTKBOSA_CMD" ]; then
+			"$RTKBOSA_CMD" -c "$bosa_k" && touch "$BOSA_CAL_FLAG" || echo "warn: rtkbosa -c returned $?"
+		fi
+
+		# 3) Dynamically activate GPON MAC + SerDes (2.5G/1.25G) without reboot or scfg edits
+		"$DIAG_CMD" rt_ponmisc init || true
+		if [ "${FACTORY_PON_BEN_POL_REV:-0}" = "1" ]; then
+			"$DIAG_CMD" rt_ponmisc set burstPolarityReverse state enable || true
+		else
+			"$DIAG_CMD" rt_ponmisc set burstPolarityReverse state disable || true
+		fi
+		"$DIAG_CMD" rt_ponmisc set mode 0 speed 0 || true
+
+		# 4) Load SMUX + OMCI + FleetConntrack platform bridge modules
+		"$INSMOD_CMD" "$MODDIR/smuxdev.ko" 2>/dev/null || true
+		"$INSMOD_CMD" "$MODDIR/omcidrv.ko" 2>/dev/null || true
+		"$INSMOD_CMD" "$MODDIR/pf_rt_fc.ko" pon_speed=0 2>/dev/null || true
+
+		# 5) Bring up eth0/nas0, create nas0_0 SMUX WAN netdev stamping skb->mark=0x10000
+		#    (streamId_en=1, streamId=0 -> GEM Flow 0) for ARP/DHCP/PPPoE/IPv4/IPv6 TX,
+		#    and match nas0 + nas0_0 MACs to factory WAN MAC so hardware L2 LUT accepts unicast RX.
+		local wan_mac="02:30:60:b1:00:0f"
+		if [ -x "$FACTORY_UC" ]; then
+			eval "$("$FACTORY_UC" macs 2>/dev/null)" || true
+			[ -n "${FACTORY_MAC_WAN:-}" ] && wan_mac="$FACTORY_MAC_WAN"
+		fi
+		ip link set dev eth0 up 2>/dev/null || true
+		ip link set dev nas0 address "$wan_mac" 2>/dev/null || true
+		ip link set dev nas0 up 2>/dev/null || true
+		if [ -x "$SMUXCTL_CMD" ]; then
+			"$SMUXCTL_CMD" --if-delete nas0_0 >/dev/null 2>&1 || true
+			"$SMUXCTL_CMD" --if-create-name nas0 nas0_0 >/dev/null 2>&1 || true
+			ip link set dev nas0_0 address "$wan_mac" 2>/dev/null || true
+			ip link set dev nas0_0 up 2>/dev/null || true
+			for tag in 0 1; do
+				"$SMUXCTL_CMD" --if nas0 --tx --tags "$tag" --rule-remove-all >/dev/null 2>&1 || true
+				"$SMUXCTL_CMD" --if nas0 --tx --tags "$tag" --filter-txif nas0_0 --set-skb-mark 0x103f8 0x10000 --target ACCEPT --rule-append >/dev/null 2>&1 || true
+				"$SMUXCTL_CMD" --if nas0 --rx --tags "$tag" --rule-remove-all >/dev/null 2>&1 || true
+				"$SMUXCTL_CMD" --if nas0 --rx --tags "$tag" --set-rxif nas0_0 --target ACCEPT --rule-append >/dev/null 2>&1 || true
+			done
+		fi
+		if [ -w /proc/fc/ctrl/wan_port_mask ]; then
+			local cur_mask new_mask
+			cur_mask=$(sed -n 's/.*\(0x[0-9a-fA-F]*\).*/\1/p' /proc/fc/ctrl/wan_port_mask 2>/dev/null || true)
+			cur_mask="${cur_mask:-0x0}"
+			new_mask=$(printf '0x%x' $((cur_mask | 0x80)))
+			echo "$new_mask" > /proc/fc/ctrl/wan_port_mask 2>/dev/null || true
+		fi
+
+		# 6) Launch omci_app (pure OMCI, no configd/tr142 required)
+		kill_pidfile "$OMCI_PID"
+		if [ -x "$GLIBC_RUN" ] && [ -x "$FX_BIN_DIR/omci_app" ]; then
+			set -- \
+				-ps gpon -s "$sn" -f off 0 -m disable -d err -t "$omci_mode" \
+				-cb 130 -cr 4 -cme 393472 -slot_veip "$veip_slot" \
+				-voice_vendor 0 -pon_mac_filter_mc 0
+			[ -n "$ploam_pwd" ] && set -- "$@" -p "$ploam_pwd"
+			[ -n "$loid" ] && set -- "$@" -l "$loid"
+			[ -n "$loid_pwd" ] && set -- "$@" -w "$loid_pwd"
+			"$GLIBC_RUN" "$FX_BIN_DIR/omci_app" "$@" >>"$LOG" 2>&1 </dev/null &
+			echo $! > "$OMCI_PID"
+			sleep 1
+		fi
+
+		# 7) Launch pondetect (SerDes CDR auto-recovery when SD=1, SYNC=0)
+		kill_pidfile "$PONDETECT_PID"
+		if [ -x "$GLIBC_RUN" ] && [ -x "$FX_BIN_DIR/pondetect" ]; then
+			"$GLIBC_RUN" "$FX_BIN_DIR/pondetect" 1 >>"$LOG" 2>&1 </dev/null &
+			echo $! > "$PONDETECT_PID"
+		fi
+
+		touch "$ACTIVE_FLAG"
+
+		# 8) Optional reassignable PON/LOS LED watcher
+		kill_pidfile "$LED_PID"
+		if [ "$led_control" = "1" ]; then
+			("$0" led-watch >/dev/null 2>&1 </dev/null &)
+			echo $! > "$LED_PID"
+		fi
+		echo "=== fx3060-gpon: started ==="
+	} >>"$LOG" 2>&1
+}
+
+gpon_stop() {
+	rm -f "$ACTIVE_FLAG"
+	kill_pidfile "$LED_PID"
+	kill_pidfile "$PONDETECT_PID"
+	kill_pidfile "$OMCI_PID"
+	killall pondetect omci_app 2>/dev/null || true
+
+	# Tear down nas0_0 SMUX netdev and unload GPON modules
+	[ -x "$SMUXCTL_CMD" ] && "$SMUXCTL_CMD" --if-delete nas0_0 >/dev/null 2>&1 || true
+	if [ -r /proc/modules ]; then
+		for m in $(awk '/^(bdp_|me_|rdp_)/ {print $1}' /proc/modules); do
+			"$RMMOD_CMD" "$m" 2>/dev/null || true
+		done
+	fi
+	"$RMMOD_CMD" pf_rt_fc 2>/dev/null || true
+	"$RMMOD_CMD" omcidrv 2>/dev/null || true
+	"$RMMOD_CMD" smuxdev 2>/dev/null || true
+
+	# Restore FleetConntrack WAN port mask
+	[ -x "$HW_INIT" ] && "$HW_INIT" reload >/dev/null 2>&1 || true
+
+	# Hand LED_PON / LED_LOS back to OpenWrt /etc/config/system if we touched them
+	if [ -f "$LED_TOUCHED_FLAG" ]; then
+		rm -f "$LED_TOUCHED_FLAG"
+		[ -x "$LED_INIT" ] && "$LED_INIT" restart >/dev/null 2>&1 || true
+	fi
+}
+
+gpon_sync() {
+	load_cfg
+	if [ "$enabled" = "1" ]; then
+		gpon_stop
+		gpon_start
+	else
+		gpon_stop
+	fi
+}
+
+case "${1:-status}" in
+	start) gpon_start ;;
+	stop) gpon_stop ;;
+	restart|sync) gpon_sync ;;
+	led-watch) led_watch_loop ;;
+	status)
+		if [ -f "$ACTIVE_FLAG" ]; then
+			echo "active"
+		else
+			echo "stopped"
+		fi
+		;;
+	*) echo "usage: $0 start|stop|restart|sync|status" >&2; exit 1 ;;
+esac
+exit 0

@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Ensure config gpon 'gpon' section exists in /etc/config/fx3060 after sysupgrade
+# from older releases that did not have GPON settings.
+
+if ! uci -q get fx3060.gpon >/dev/null 2>&1; then
+	uci -q batch <<'EOF'
+set fx3060.gpon=gpon
+set fx3060.gpon.enabled='0'
+set fx3060.gpon.gpon_sn='auto'
+set fx3060.gpon.ploam_pwd=''
+set fx3060.gpon.loid=''
+set fx3060.gpon.loid_pwd=''
+set fx3060.gpon.omci_mode='router'
+set fx3060.gpon.veip_slot='14'
+set fx3060.gpon.led_control='1'
+commit fx3060
+EOF
+fi
+exit 0

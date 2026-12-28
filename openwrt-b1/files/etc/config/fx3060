@@ -47,3 +47,21 @@ config wifi 'wlan1'
 	option powerpercent '100'
 	option tx_mode '2'
 	option antdiv '0'
+
+config gpon 'gpon'
+	# Opt-in native GPON (Semtech GN25L95 BOSA + Realtek OMCI).
+	# Disabled ('0') by default: 0% CPU, 0 MB RAM, no PON modules or daemons loaded.
+	option enabled '0'
+	# GPON Serial Number (12 chars e.g. DLNK12345678, or 'auto' for factory config_hs.xml SN)
+	option gpon_sn 'auto'
+	# Optional PLOAM password / registration ID (up to 10 ASCII chars; blank = none)
+	option ploam_pwd ''
+	# Optional LOID / LOID password (blank = none)
+	option loid ''
+	option loid_pwd ''
+	# OMCI device mode: 'router' (VEIP -> nas0 WAN) or 'bridge'
+	option omci_mode 'router'
+	# OMCI VEIP slot ID (stock B1 default: 14)
+	option veip_slot '14'
+	# Drive LED_PON & LED_LOS automatically while GPON is enabled ('0' leaves /etc/config/system in full control)
+	option led_control '1'

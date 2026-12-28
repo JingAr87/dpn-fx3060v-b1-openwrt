@@ -475,9 +475,53 @@ return view.extend({
 		sW1.addremove = false;
 		addWifiOptions(sW1);
 
-		this.maps = [ mHw, mW0, mW1 ];
+		const mGpon = new form.Map('fx3060');
+		const sGpon = mGpon.section(form.NamedSection, 'gpon', 'gpon', _('GPON Optical WAN (Opt-In — Semtech GN25L95 + OMCI)'));
+		sGpon.anonymous = false;
+		sGpon.addremove = false;
 
-		return Promise.all([ mHw.render(), mW0.render(), mW1.render() ]).then(function(rendered) {
+		o = sGpon.option(form.Flag, 'enabled', _('Enable GPON Stack'),
+			_('Disabled by default (0% CPU / 0 MB RAM). Enabling loads BOSA calibration, activates the GPON MAC on nas0, and starts omci_app + pondetect.'));
+		o.default = '0';
+		o.rmempty = false;
+
+		o = sGpon.option(form.Value, 'gpon_sn', _('GPON Serial Number'),
+			_('Use "auto" for factory serial number from /config/config_hs.xml, or enter a 12-character SN (e.g. DLNK12345678).'));
+		o.default = 'auto';
+		o.placeholder = 'auto';
+
+		o = sGpon.option(form.Value, 'ploam_pwd', _('PLOAM Password / Registration ID'),
+			_('Optional GPON PLOAM password (up to 10 ASCII characters). Leave blank if not required by your OLT.'));
+		o.password = true;
+		o.rmempty = true;
+
+		o = sGpon.option(form.Value, 'loid', _('LOID (Optional)'),
+			_('Optional Logical ONU ID for OMCI LOID authentication.'));
+		o.rmempty = true;
+
+		o = sGpon.option(form.Value, 'loid_pwd', _('LOID Password (Optional)'));
+		o.password = true;
+		o.rmempty = true;
+
+		o = sGpon.option(form.ListValue, 'omci_mode', _('OMCI Device Mode'),
+			_('Router (VEIP) terminates WAN on nas0 in OpenWrt; Bridge passes OLT VLANs through L2.'));
+		o.value('router', _('Router (VEIP -> nas0)'));
+		o.value('bridge', _('Bridge'));
+		o.default = 'router';
+
+		o = sGpon.option(form.Value, 'veip_slot', _('OMCI VEIP Slot ID'),
+			_('Stock B1 default is 14.'));
+		o.datatype = 'uinteger';
+		o.default = '14';
+
+		o = sGpon.option(form.Flag, 'led_control', _('Automatic PON / LOS LED Control'),
+			_('When GPON is enabled: LOS blinks while down, PON blinks while ranging, PON solid on O5. Disable to assign LED_PON / LED_LOS manually in System -> LED Configuration.'));
+		o.default = '1';
+		o.rmempty = false;
+
+		this.maps = [ mHw, mW0, mW1, mGpon ];
+
+		return Promise.all([ mHw.render(), mW0.render(), mW1.render(), mGpon.render() ]).then(function(rendered) {
 			const overviewPane = E('div', {}, [
 				E('div', { 'class': 'cbi-section' }, [
 					E('h3', {}, _('Live Hardware Status')),
@@ -555,7 +599,42 @@ return view.extend({
 
 			function renderPeripheralsTables(data) {
 				const pon = (data && data.pon) || {};
+				const gpon = (data && data.gpon) || {};
 				const fxs = (data && data.fxs) || {};
+
+				const gponRows = [];
+				if (gpon.active) {
+					const st = gpon.onu_state || 'O1';
+					const stColor = (st === 'O5') ? '#2e7d32' : ((st === 'O2' || st === 'O3' || st === 'O4') ? '#ef6c00' : '#757575');
+					const daemons = [
+						'omci_app: ' + (gpon.omci_running ? 'UP' : 'DOWN'),
+						'pondetect: ' + (gpon.pondetect_running ? 'UP' : 'DOWN')
+					].join(' | ');
+					const nas = gpon.nas0 || {};
+					const pm = gpon.pm || {};
+					gponRows.push(
+						[ _('GPON Stack'), statusPill(_('Active'), '#2e7d32') ],
+						[ _('PLOAM State'), statusPill(gpon.onu_state_label || st, stColor) ],
+						[ _('ONU ID / EqD'), (gpon.onu_id != null ? String(gpon.onu_id) : _('Unassigned')) + (gpon.eqd != null ? ' (EqD: ' + gpon.eqd + ')' : '') ],
+						[ _('Active GPON SN'), gpon.active_sn || gpon.factory_sn || gpon.configured_sn || _('N/A') ],
+						[ _('PON Mode / Rate'), gpon.mode_speed || _('GPON 2.5G/1.25G') ],
+						[ _('Daemons'), daemons ],
+						[ _('OLT Vendor / Equip ID'), (gpon.olt_vendor || gpon.olt_eqid) ? ((gpon.olt_vendor || '?') + ' / ' + (gpon.olt_eqid || '?')) : _('Waiting for OMCI ME 131') ],
+						[ _('OMCC / T-CONTs'), 'OMCC: ' + (gpon.omcc_port != null ? gpon.omcc_port : '-') + ' | T-CONTs: ' + ((gpon.tconts && gpon.tconts.length) ? gpon.tconts.join(', ') : _('None')) ],
+						[ _('GEM Flows (US / DS)'), 'US: ' + ((gpon.us_flows && gpon.us_flows.length) ? gpon.us_flows.join(', ') : _('None')) + ' | DS: ' + ((gpon.ds_flows && gpon.ds_flows.length) ? gpon.ds_flows.join(', ') : _('None')) ],
+						[ _('WAN Netdev (nas0)'), E('span', {}, [
+							statusPill(nas.carrier ? _('Carrier UP') : _('No Carrier'), nas.carrier ? '#2e7d32' : '#757575'),
+							' RX: ' + (nas.rx_packets || 0) + ' pkts (' + (nas.rx_bytes || 0) + ' B) | TX: ' + (nas.tx_packets || 0) + ' pkts (' + (nas.tx_bytes || 0) + ' B)'
+						]) ],
+						[ _('FEC / BIP-8 Counters'), 'BIP: ' + (pm.bip_errors != null ? pm.bip_errors : '-') + ' | FEC Corr: ' + (pm.fec_corrected != null ? pm.fec_corrected : '-') + ' | FEC Uncorr: ' + (pm.fec_uncorrected != null ? pm.fec_uncorrected : '-') ]
+					);
+				} else {
+					gponRows.push(
+						[ _('GPON Stack'), statusPill(_('Disabled — 0 MB RAM / 0% CPU overhead'), '#1565c0') ],
+						[ _('Factory GPON SN'), gpon.factory_sn || _('Not found in /config/config_hs.xml') ],
+						[ _('Configured Mode'), (gpon.omci_mode || 'router') + (gpon.led_control ? ' (Auto PON/LOS LEDs when enabled)' : ' (Manual LEDs)') ]
+					);
+				}
 
 				const ponRows = [];
 				if (pon.present) {
@@ -567,13 +646,16 @@ return view.extend({
 						: (pon.tx_fault
 							? statusPill(_('TX Fault'), '#c62828')
 							: statusPill(pon.tx_power_dbm != null ? Number(pon.tx_power_dbm).toFixed(2) + ' dBm' : _('Active'), '#2e7d32'));
+					const calBadge = pon.bosa_calibrated
+						? statusPill(_('Calibrated (rtkbosa_k.bin)'), '#2e7d32')
+						: statusPill(_('Uncalibrated (GPON disabled)'), '#757575');
 					ponRows.push(
-						[ _('Transceiver Bus'), E('span', {}, [ pon.i2c_bus + ' @ ' + pon.i2c_addr + ' ', statusPill(_('Detected (SFF-8472 A2h)'), '#2e7d32') ]) ],
+						[ _('Transceiver'), E('span', {}, [ (pon.bosa_model || 'SFF-8472') + ' (' + pon.i2c_bus + ' @ ' + pon.i2c_addr + ') ', calBadge ]) ],
 						[ _('RX Optical Power'), rxBadge ],
 						[ _('TX Laser State'), txBadge ],
 						[ _('TX Bias Current'), pon.tx_bias_ma != null ? Number(pon.tx_bias_ma).toFixed(3) + ' mA' : _('N/A') ],
 						[ _('Supply Voltage (Vcc)'), pon.vcc_v != null ? Number(pon.vcc_v).toFixed(3) + ' V' : _('N/A') ],
-						[ _('BOSA Temperature (raw)'), pon.temp_c != null ? Number(pon.temp_c).toFixed(2) + ' °C (' + _('uncalibrated until BOSA cal loaded') + ')' : _('N/A') ],
+						[ _('BOSA Temperature'), pon.temp_c != null ? Number(pon.temp_c).toFixed(2) + ' °C' + (pon.bosa_calibrated ? '' : ' (' + _('raw, uncalibrated') + ')') : _('N/A') ],
 						[ _('SFF-8472 Status Byte'), pon.status_hex || _('N/A') ]
 					);
 				} else {
@@ -602,9 +684,15 @@ return view.extend({
 
 				return E('div', {}, [
 					E('div', { 'class': 'cbi-section' }, [
-						E('h3', {}, _('GPON Optical Transceiver (Phase 1 — I2C DOM)')),
+						E('h3', {}, _('GPON Registration, OMCI & Live Counters')),
 						E('div', { 'class': 'cbi-section-descr' },
-							_('On-demand SFF-8472 optical transceiver telemetry read directly over /dev/i2c-0. No PLOAM/OMCI background daemon is running.')),
+							_('Queried strictly on demand when this tab is open or refreshed. Zero background polling when closed or disabled.')),
+						mkTable(gponRows)
+					]),
+					E('div', { 'class': 'cbi-section' }, [
+						E('h3', {}, _('Optical Transceiver (Semtech GN25L95 — SFF-8472 A2h DOM)')),
+						E('div', { 'class': 'cbi-section-descr' },
+							_('Direct I2C DOM readings from /dev/i2c-0 @ 0x51. Temperature & power LUTs calibrate automatically when GPON is enabled.')),
 						mkTable(ponRows)
 					]),
 					E('div', { 'class': 'cbi-section' }, [
@@ -640,10 +728,11 @@ return view.extend({
 			}, _('Probe / Refresh'));
 
 			const periphPane = E('div', {}, [
+				rendered[3],
 				E('div', { 'class': 'cbi-section' }, [
 					E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px' }, [
 						E('div', { 'class': 'cbi-section-descr', 'style': 'margin:0' },
-							_('On-demand peripheral diagnostics. Neither GPON nor FXS runs any background daemon or polling loop.')),
+							_('On-demand peripheral diagnostics. Neither GPON (when disabled) nor FXS runs any background daemon.')),
 						periphRefreshBtn
 					]),
 					periphContent
